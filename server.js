@@ -1,4 +1,5 @@
 const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const WebSocket = require('ws');
 
@@ -7,6 +8,7 @@ app.use(express.json());
 app.use(express.static(__dirname));
 
 const DATA_FILE = '/data/config.json';
+const LOG_DIR = '/data/logs';
 const MAX_SENSOR_AGE_HOURS = 2;
 const RATE_LIMIT_MINUTES = 5;
 const token = process.env.SUPERVISOR_TOKEN;
@@ -26,6 +28,19 @@ let roomState = {};
 // Memory tracker to prevent offline notification spam every 60 seconds
 let offlineNotified = new Set();
 
+function getTodayStr() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: haTimeZone });
+}
+
+function pruneOldLogs() {
+  if (!fs.existsSync(LOG_DIR)) return;
+  const cutoff = Date.now() - 7 * 86400000;
+  for (const f of fs.readdirSync(LOG_DIR)) {
+    const t = Date.parse(`${f.replace(/\.log$/, '')}T00:00:00Z`);
+    if (!isNaN(t) && t < cutoff) fs.unlinkSync(path.join(LOG_DIR, f));
+  }
+}
+
 function log(...args) {
   const timestamp = new Date().toLocaleString('en-GB', {
     timeZone: haTimeZone,
@@ -37,8 +52,17 @@ function log(...args) {
     second: '2-digit',
     hour12: false
   });
-  console.log(`[${timestamp}]`, ...args);
+  const line = `[${timestamp}] ${args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}`;
+  console.log(line);
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.appendFileSync(path.join(LOG_DIR, `${getTodayStr()}.log`), line + '\n');
+  } catch (err) {
+    console.error('[LOG WRITE ERROR]', err.message);
+  }
 }
+
+pruneOldLogs();
 
 if (fs.existsSync(DATA_FILE)) {
   config = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
@@ -495,12 +519,32 @@ app.post('/api/toggleEntity', (req, res) => {
   res.json({ success: true });
 });
 
+app.get('/api/logs', (req, res) => {
+  const files = fs.existsSync(LOG_DIR)
+    ? fs.readdirSync(LOG_DIR).filter(f => /^\d{4}-\d{2}-\d{2}\.log$/.test(f)).sort().reverse().slice(0, 7)
+    : [];
+  const items = files.map(f => {
+    const sizeKB = (fs.statSync(path.join(LOG_DIR, f)).size / 1024).toFixed(1);
+    return `<li><a href="logs/download?file=${f}" download="${f}">${f}</a> (${sizeKB} KB)</li>`;
+  }).join('');
+  res.type('html').send(`<html><body><h2>AC Logs (Last 7 Days)</h2><ul>${items || '<li>No logs yet</li>'}</ul></body></html>`);
+});
+
+app.get('/api/logs/download', (req, res) => {
+  const file = req.query.file;
+  if (!file || !/^\d{4}-\d{2}-\d{2}\.log$/.test(file)) return res.status(400).send('Bad file');
+  const fullPath = path.join(LOG_DIR, file);
+  if (!fs.existsSync(fullPath)) return res.status(404).send('Not found');
+  res.download(fullPath, file);
+});
+
 const port = process.env.SUPERVISOR_INGRESS_PORT || 8099;
 
 if (require.main === module) {
   if (token) {
     connectWebSocket();
     setInterval(() => {
+      pruneOldLogs();
       if (ws && ws.readyState === WebSocket.OPEN) evaluateLogic(ws);
     }, 60000);
   } else {

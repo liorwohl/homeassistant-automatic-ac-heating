@@ -628,6 +628,10 @@ class ConfigPage extends LitElement {
           <button type="submit"><i class="icon">💾</i> Save Configuration</button>
         </div>
       </form>
+
+      <p>
+        <a href="./api/logs">See last 7 days logs here</a>
+      </p>
     `;
   }
 }
