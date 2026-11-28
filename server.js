@@ -20,6 +20,7 @@ let evaluateTimeout = null;
 let ws = null;
 let reconnectTimer = null;
 let lastScheduleKeys = {};
+let roomState = {};
 
 // Memory tracker to prevent offline notification spam every 60 seconds
 let offlineNotified = new Set();
@@ -95,33 +96,49 @@ function getSensorError(sensorId) {
 }
 
 /**
- * Calculates the dynamic setpoint using an external room sensor, or falls back to targetTemp.
+ * Calculates a smoothed, rate-limited setpoint anchored around targetTemp using an external room sensor.
  */
-function getEffectiveTemp(acConfig, targetTemp, targetMode, useSensor = true) {
+function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true) {
   const clampedTarget = Math.min(30, Math.max(17, targetTemp));
   if (!acConfig.temp_sensor || !useSensor) return clampedTarget;
 
-  const attributes = states[acConfig.entity_id]?.attributes;
-  const roomTemp = parseFloat(states[acConfig.temp_sensor]?.state);
-  const acInternal = parseFloat(attributes?.current_temperature);
-  if (isNaN(roomTemp) || isNaN(acInternal)) {
-    log(`[FALLBACK] ${acConfig.entity_id}: invalid temp reading (room=${roomTemp}, internal=${acInternal}), using ${clampedTarget}°C`);
+  const rawRoom = parseFloat(states[acConfig.temp_sensor]?.state);
+  if (isNaN(rawRoom)) {
+    log(`[FALLBACK] ${acConfig.entity_id}: invalid room temp reading (room=${rawRoom}), using ${clampedTarget}°C`);
     return clampedTarget;
   }
 
-  const step = parseFloat(attributes?.target_temp_step) || 0.5;
-  const currentTemp = parseFloat(attributes?.temperature);
+  const attributes = states[acConfig.entity_id]?.attributes;
+  const now = Date.now();
+  const prev = roomState[acConfig.entity_id];
+  const sameBlock = prev && prev.blockTime === blockTime;
+  const dtMin = sameBlock ? Math.max(0.1, (now - prev.lastTick) / 60000) : 1;
 
+  // Smooth room temp & estimate how fast it's drifting (°C/min)
+  const alpha = sameBlock ? Math.min(1, dtMin / 15) : 1;
+  const baseRoom = sameBlock ? prev.room : rawRoom;
+  const room = baseRoom + alpha * (rawRoom - baseRoom);
+  const driftPerMin = sameBlock ? (room - prev.room) / dtMin : 0;
+
+  const step = parseFloat(attributes?.target_temp_step) || 0.5;
   const heatOffset = targetMode === 'heat' ? (parseFloat(acConfig.heat_offset) || 0) : 0;
   const tempMultiplier = parseFloat(acConfig.temp_multiplier) || 1;
-  const raw = Math.min(30, Math.max(17, acInternal + heatOffset + (targetTemp - roomTemp) * tempMultiplier));
 
-  // Deadband to prevent sensor flicker ping-ponging across rounding boundaries
-  if (!isNaN(currentTemp) && Math.abs(raw - currentTemp) < step * 0.8) {
-    log(`[HOLD] ${acConfig.entity_id}: deadband holding ${currentTemp}°C (raw=${raw.toFixed(2)}, room=${roomTemp}, internal=${acInternal})`);
-    return currentTemp;
-  }
-  return Number((Math.round(raw / step) * step).toFixed(1));
+  // Dampen response when already moving toward target so it doesn't overshoot and swing back
+  const error = targetTemp - room;
+  const movingTowardTarget = (error > 0 && driftPerMin > 0.01) || (error < 0 && driftPerMin < -0.01);
+  const damping = movingTowardTarget ? 0.5 : 1;
+
+  const desired = Math.min(30, Math.max(17, clampedTarget + heatOffset + error * tempMultiplier * damping));
+  const baseSetpoint = sameBlock ? prev.setpoint : clampedTarget;
+
+  // Rate-limit setpoint changes (max 0.5°C per 5 min) so the compressor stays steady
+  const maxDelta = sameBlock ? Math.max(step, (0.5 / 5) * dtMin) : Infinity;
+  const delta = Math.max(-maxDelta, Math.min(maxDelta, desired - baseSetpoint));
+  const nextSetpoint = Number((Math.round((baseSetpoint + delta) / step) * step).toFixed(1));
+
+  roomState[acConfig.entity_id] = { room, setpoint: nextSetpoint, blockTime, lastTick: now };
+  return nextSetpoint;
 }
 
 /**
@@ -155,13 +172,6 @@ function evaluateLogic(ws) {
     return;
   }
 
-  const isGuest = config.guest && states[config.guest]?.state === 'on';
-  const zoneState = parseFloat(states[config.zone]?.state || '0');
-  const isHome = !config.zone || zoneState > 0 || isGuest;
-
-  const openWindows = config.windows.filter(w => states[w]?.state === 'on');
-  const anyWindowOpen = openWindows.length > 0;
-
   // Resolve current time using Home Assistant's timezone to prevent Docker UTC offsets
   const timeStr = new Date().toLocaleTimeString('en-GB', {
     timeZone: haTimeZone,
@@ -170,9 +180,18 @@ function evaluateLogic(ws) {
     hourCycle: 'h23'
   });
 
+  const isGuest = config.guest && states[config.guest]?.state === 'on';
+  const zoneState = parseFloat(states[config.zone]?.state || '0');
+  const isHome = !config.zone || zoneState > 0 || isGuest;
+  log(`[DEBUG] time=${timeStr} zone=${config.zone} state=${states[config.zone]?.state} (${zoneState}) guest=${isGuest} isHome=${isHome}`);
+
+  const openWindows = config.windows.filter(w => states[w]?.state === 'on');
+  const anyWindowOpen = openWindows.length > 0;
+
   // Evaluate global shutdown conditions: empty house or open windows
   if (!isHome || anyWindowOpen) {
     lastScheduleKeys = {};
+    roomState = {};
     const reason = !isHome
       ? `House is empty (zone=${zoneState}, guest=${Boolean(isGuest)})`
       : `Open window(s): ${openWindows.map(w => states[w].attributes.friendly_name || w).join(', ')}`;
@@ -232,6 +251,7 @@ function evaluateLogic(ws) {
     // Handle per-AC scheduled off period
     if (target.mode === 'off') {
       delete lastScheduleKeys[ac.entity_id];
+      delete roomState[ac.entity_id];
       if (s.state !== 'off') {
         log(`[DECISION] ${ac.entity_id}: scheduled off (${target.time}), currently ${s.state} -> turn_off`);
         acsToTurnOff.push(ac.entity_id);
@@ -253,7 +273,7 @@ function evaluateLogic(ws) {
       offlineNotified.delete(ac.temp_sensor);
     }
 
-    const effectiveTemp = getEffectiveTemp(ac, parseFloat(target.temp), target.mode, !sensorError);
+    const effectiveTemp = getEffectiveTemp(ac, parseFloat(target.temp), target.mode, target.time, !sensorError);
     const scheduleKey = `${target.time}|${target.mode}|${target.temp}|${target.fan}`;
 
     // SHORT-CIRCUIT: If the AC is off but should be on (or vice versa), flag it immediately.
