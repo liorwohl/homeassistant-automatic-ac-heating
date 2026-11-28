@@ -8,6 +8,7 @@ app.use(express.static(__dirname));
 
 const DATA_FILE = '/data/config.json';
 const MAX_SENSOR_AGE_HOURS = 2;
+const RATE_LIMIT_MINUTES = 5;
 const token = process.env.SUPERVISOR_TOKEN;
 
 let config = { acs: [], windows: [], master: "", guest: "", zone: "zone.home", schedule: [] };
@@ -96,48 +97,58 @@ function getSensorError(sensorId) {
 }
 
 /**
- * Calculates a smoothed, rate-limited setpoint anchored around targetTemp using an external room sensor.
+ * Calculates a smoothed, rate-limited setpoint using an external room sensor, or falls back to targetTemp.
  */
 function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true) {
   const clampedTarget = Math.min(30, Math.max(17, targetTemp));
   if (!acConfig.temp_sensor || !useSensor) return clampedTarget;
 
+  const attributes = states[acConfig.entity_id]?.attributes;
   const rawRoom = parseFloat(states[acConfig.temp_sensor]?.state);
-  if (isNaN(rawRoom)) {
-    log(`[FALLBACK] ${acConfig.entity_id}: invalid room temp reading (room=${rawRoom}), using ${clampedTarget}°C`);
+  const rawInternal = parseFloat(attributes?.current_temperature);
+  if (isNaN(rawRoom) || isNaN(rawInternal)) {
+    log(`[FALLBACK] ${acConfig.entity_id}: invalid temp reading (room=${rawRoom}, internal=${rawInternal}), using ${clampedTarget}°C`);
     return clampedTarget;
   }
 
-  const attributes = states[acConfig.entity_id]?.attributes;
   const now = Date.now();
   const prev = roomState[acConfig.entity_id];
   const sameBlock = prev && prev.blockTime === blockTime;
-  const dtMin = sameBlock ? Math.max(0.1, (now - prev.lastTick) / 60000) : 1;
+  const dtMin = sameBlock ? Math.max(0, (now - prev.lastTick) / 60000) : 0;
 
-  // Smooth room temp & estimate how fast it's drifting (°C/min)
-  const alpha = sameBlock ? Math.min(1, dtMin / 15) : 1;
-  const baseRoom = sameBlock ? prev.room : rawRoom;
-  const room = baseRoom + alpha * (rawRoom - baseRoom);
-  const driftPerMin = sameBlock ? (room - prev.room) / dtMin : 0;
+  // Heavy smoothing on both room and AC internal temp (20-min time constant) so coil heat doesn't cause oscillation
+  const alpha = sameBlock ? Math.min(1, dtMin / 20) : 1;
+  const room = sameBlock ? prev.room + alpha * (rawRoom - prev.room) : rawRoom;
+  const internal = sameBlock ? prev.internal + alpha * (rawInternal - prev.internal) : rawInternal;
 
   const step = parseFloat(attributes?.target_temp_step) || 0.5;
   const heatOffset = targetMode === 'heat' ? (parseFloat(acConfig.heat_offset) || 0) : 0;
   const tempMultiplier = parseFloat(acConfig.temp_multiplier) || 1;
-
-  // Dampen response when already moving toward target so it doesn't overshoot and swing back
   const error = targetTemp - room;
-  const movingTowardTarget = (error > 0 && driftPerMin > 0.01) || (error < 0 && driftPerMin < -0.01);
-  const damping = movingTowardTarget ? 0.5 : 1;
 
-  const desired = Math.min(30, Math.max(17, clampedTarget + heatOffset + error * tempMultiplier * damping));
-  const baseSetpoint = sameBlock ? prev.setpoint : clampedTarget;
+  // Shift relative to smoothed internal sensor so the AC actually turns on when room < target
+  const desired = Math.min(30, Math.max(17, internal + heatOffset + error * tempMultiplier));
 
-  // Rate-limit setpoint changes (max 0.5°C per 5 min) so the compressor stays steady
-  const maxDelta = sameBlock ? Math.max(step, (0.5 / 5) * dtMin) : Infinity;
-  const delta = Math.max(-maxDelta, Math.min(maxDelta, desired - baseSetpoint));
-  const nextSetpoint = Number((Math.round((baseSetpoint + delta) / step) * step).toFixed(1));
+  let nextSetpoint;
+  let lastChange;
 
-  roomState[acConfig.entity_id] = { room, setpoint: nextSetpoint, blockTime, lastTick: now };
+  if (!sameBlock) {
+    nextSetpoint = Number((Math.round(desired / step) * step).toFixed(1));
+    lastChange = now;
+  } else {
+    const minSinceChange = Math.max(0, (now - prev.lastChange) / 60000);
+    if (minSinceChange < RATE_LIMIT_MINUTES) {
+      nextSetpoint = prev.setpoint;
+      lastChange = prev.lastChange;
+    } else {
+      const maxDelta = (step / RATE_LIMIT_MINUTES) * minSinceChange;
+      const delta = Math.max(-maxDelta, Math.min(maxDelta, desired - prev.setpoint));
+      nextSetpoint = Number((Math.round((prev.setpoint + delta) / step) * step).toFixed(1));
+      lastChange = nextSetpoint !== prev.setpoint ? now : prev.lastChange;
+    }
+  }
+
+  roomState[acConfig.entity_id] = { room, internal, setpoint: nextSetpoint, blockTime, lastTick: now, lastChange };
   return nextSetpoint;
 }
 
@@ -180,10 +191,16 @@ function evaluateLogic(ws) {
     hourCycle: 'h23'
   });
 
-  const isGuest = config.guest && states[config.guest]?.state === 'on';
-  const zoneState = parseFloat(states[config.zone]?.state || '0');
-  const isHome = !config.zone || zoneState > 0 || isGuest;
-  log(`[DEBUG] time=${timeStr} zone=${config.zone} state=${states[config.zone]?.state} (${zoneState}) guest=${isGuest} isHome=${isHome}`);
+  const isGuest = Boolean(config.guest && states[config.guest]?.state === 'on');
+  const rawZone = states[config.zone]?.state;
+  const parsedZone = parseFloat(rawZone);
+  const zoneUnknown = Boolean(config.zone && isNaN(parsedZone));
+  if (zoneUnknown) {
+    log(`[WARN] Zone (${config.zone}) state is ${rawZone ?? 'missing'} — assuming home`);
+  }
+  const zoneCount = isNaN(parsedZone) ? 0 : parsedZone;
+  const isHome = Boolean(!config.zone || zoneUnknown || zoneCount > 0 || isGuest);
+  log(`[DEBUG] time=${timeStr} zone=${config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}`);
 
   const openWindows = config.windows.filter(w => states[w]?.state === 'on');
   const anyWindowOpen = openWindows.length > 0;
@@ -193,7 +210,7 @@ function evaluateLogic(ws) {
     lastScheduleKeys = {};
     roomState = {};
     const reason = !isHome
-      ? `House is empty (zone=${zoneState}, guest=${Boolean(isGuest)})`
+      ? `House is empty (zone=${zoneCount}, guest=${isGuest})`
       : `Open window(s): ${openWindows.map(w => states[w].attributes.friendly_name || w).join(', ')}`;
 
     // Filter ACs to only send turn_off commands to units genuinely active (ignoring offline/unknown units)
@@ -389,7 +406,7 @@ function connectWebSocket() {
   ws.on('open', () => {
     log('[WS] Connected! Sending authentication token...');
     ws.send(JSON.stringify({ type: 'auth', access_token: token }));
-    if (reconnectTimer) clearInterval(reconnectTimer);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
   });
 
   ws.on('message', (data) => {
@@ -454,19 +471,6 @@ function connectWebSocket() {
   });
 }
 
-// Start initial connection (or load mock data when running locally without HA)
-if (token) {
-  connectWebSocket();
-  setInterval(() => {
-    if (ws && ws.readyState === WebSocket.OPEN) evaluateLogic(ws);
-  }, 60000);
-} else {
-  log('[DEV] No SUPERVISOR_TOKEN found — loading mock.json');
-  const mock = require('./mock.json');
-  mock.entities.forEach(e => { states[e.entity_id] = e; });
-  config = mock.config;
-}
-
 // --- API Routes ---
 
 app.get('/api/entities', (req, res) => res.json(Object.values(states)));
@@ -476,6 +480,8 @@ app.get('/api/config', (req, res) => res.json(config));
 app.post('/api/config', (req, res) => {
   config = req.body;
   config.acs = config.acs.filter(ac => ac.entity_id);
+  roomState = {};
+  lastScheduleKeys = {};
   fs.writeFileSync(DATA_FILE, JSON.stringify(config, null, 2));
   log(`[API] Config saved (${config.acs.length} ACs, ${config.schedule.length} schedule blocks):`, JSON.stringify(config, null, 2));
   if (ws && ws.readyState === WebSocket.OPEN) evaluateLogic(ws);
@@ -490,4 +496,36 @@ app.post('/api/toggleEntity', (req, res) => {
 });
 
 const port = process.env.SUPERVISOR_INGRESS_PORT || 8099;
-app.listen(port, () => log(`[HTTP] Express Server listening on port ${port}`));
+
+if (require.main === module) {
+  if (token) {
+    connectWebSocket();
+    setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) evaluateLogic(ws);
+    }, 60000);
+  } else {
+    log('[DEV] No SUPERVISOR_TOKEN found — loading mock.json');
+    const mock = require('./mock.json');
+    mock.entities.forEach(e => { states[e.entity_id] = e; });
+    config = mock.config;
+  }
+
+  app.listen(port, () => log(`[HTTP] Express Server listening on port ${port}`));
+}
+
+module.exports = {
+  getEffectiveTemp,
+  getTargetBlock,
+  getSensorError,
+  evaluateLogic,
+  _state: {
+    get config() { return config; },
+    set config(v) { config = v; },
+    get states() { return states; },
+    set states(v) { states = v; },
+    get roomState() { return roomState; },
+    set roomState(v) { roomState = v; },
+    get lastScheduleKeys() { return lastScheduleKeys; },
+    set lastScheduleKeys(v) { lastScheduleKeys = v; }
+  }
+};
