@@ -182,14 +182,16 @@ class ConfigPage extends LitElement {
 
         .bar {
           display: flex;
-          height: 1.5rem;
+          height: 2.35rem;
           border-radius: 0.35rem;
           overflow: hidden;
 
           .segment {
             display: flex;
+            flex-direction: column;
             align-items: center;
             justify-content: center;
+            line-height: 1.15;
             font-size: 0.75rem;
             font-weight: 500;
             color: #fff;
@@ -532,7 +534,6 @@ class ConfigPage extends LitElement {
                     type="time"
                     .value="${block.time}"
                     @change="${e => this.updateBlock(i, 'time', e.target.value)}"
-                    @blur="${this.sortBlocks}"
                   >
                 </div>
                 <div class="field">
@@ -609,8 +610,11 @@ class ConfigPage extends LitElement {
                     <div
                       class="segment ${block.mode}"
                       style="width: ${((end - start) / 1440) * 100}%"
-                      title="${block.time} · ${block.mode.toUpperCase()}${block.mode !== 'off' ? ` ${block.temp}°C` : ''}"
-                    >${block.mode === 'off' ? 'OFF' : `${block.temp}°`}</div>
+                    >
+                      ${block.mode === 'off'
+                        ? 'OFF'
+                        : html`<span>${block.temp}°</span><span class="fan">${block.fan}</span>`}
+                    </div>
                   `)}
                 </div>
                 <div class="ticks">
