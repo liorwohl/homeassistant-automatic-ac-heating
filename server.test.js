@@ -1,6 +1,6 @@
 const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { getEffectiveTemp, getTargetBlock, getSensorError, evaluateLogic, _state } = require('./server.js');
+const { describeStateChange, getEffectiveTemp, getTargetBlock, getSensorError, evaluateLogic, _state } = require('./server.js');
 
 const AC_ID = 'climate.152832117696006_climate';
 const AC2_ID = 'climate.153931629323181_climate';
@@ -36,20 +36,58 @@ function resetState() {
       state: '16.3',
       last_reported: new Date().toISOString(),
       attributes: { friendly_name: 'Livingroom Temp' }
-    }
+    },
+    'sensor.152832117696006_total_energy_consumption': { state: '123.45' }
   };
 }
+
+describe('describeStateChange', () => {
+  it('ignores attribute-only climate updates (e.g. internal temp poll)', () => {
+    const oldState = { state: 'heat', attributes: { temperature: 17, fan_mode: 'auto', current_temperature: 19 } };
+    const newState = { state: 'heat', attributes: { temperature: 17, fan_mode: 'auto', current_temperature: 19.5 } };
+    assert.equal(describeStateChange(AC_ID, oldState, newState), null);
+  });
+
+  it('reports climate mode, temperature, and fan_mode changes', () => {
+    const oldState = { state: 'heat', attributes: { temperature: 17, fan_mode: 'auto' } };
+    const newState = { state: 'heat', attributes: { temperature: 18, fan_mode: 'high' } };
+    assert.equal(describeStateChange(AC_ID, oldState, newState), 'temp 17->18, fan auto->high');
+  });
+
+  it('ignores unchanged non-climate states and reports actual changes', () => {
+    assert.equal(describeStateChange(SENSOR_ID, { state: '16.5' }, { state: '16.5' }), null);
+    assert.equal(describeStateChange(SENSOR_ID, { state: '16.5' }, { state: '16.4' }), '16.5->16.4');
+  });
+});
 
 describe('getEffectiveTemp', () => {
   beforeEach(resetState);
 
-  it('heats immediately when room is below 17°C target even with warmer internal coil sensor', () => {
+  it('heats proportionally in cruise band when room is within 0.8°C below target', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
     const temp = getEffectiveTemp(ac, 17, 'heat', '05:00');
     assert.equal(temp, 19);
   });
 
-  it('idles/drops to 17°C once room reaches or exceeds target', () => {
+  it('triggers fast-warmup override (30°C) immediately when room is >= 0.8°C below target', () => {
+    _state.states[SENSOR_ID].state = '16.0';
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
+    assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 30);
+  });
+
+  it('hands back to proportional cruise cleanly once room warms within 0.8°C of target', () => {
+    _state.states[SENSOR_ID].state = '15.5';
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
+    assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 30);
+
+    // Room warms to 16.5°C (within 0.8°C of 17°C): drops out of fast-warmup into cruise band
+    _state.states[SENSOR_ID].state = '16.5';
+    _state.roomState[AC_ID].lastTick = Date.now() - 20 * 60_000;
+    const cruiseTemp = getEffectiveTemp(ac, 17, 'heat', '05:00');
+    assert.ok(cruiseTemp < 30 && cruiseTemp >= 17);
+  });
+
+  it('idles/drops to 17°C once room reaches target + 0.3°C', () => {
     _state.states[SENSOR_ID].state = '17.5';
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
     const temp = getEffectiveTemp(ac, 17, 'heat', '05:00');
@@ -85,10 +123,10 @@ describe('getEffectiveTemp', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: 0, temp_multiplier: 2 };
     getEffectiveTemp(ac, 17, 'heat', '05:00');
 
-    _state.states[SENSOR_ID].state = '18.0';
+    _state.states[SENSOR_ID].state = '20.5';
     _state.states[AC_ID].attributes.current_temperature = 20;
     const nextBlockTemp = getEffectiveTemp(ac, 21, 'heat', '09:30');
-    assert.equal(nextBlockTemp, 26);
+    assert.equal(nextBlockTemp, 21);
   });
 
   it('falls back to clamped targetTemp when room or internal sensor is invalid', () => {

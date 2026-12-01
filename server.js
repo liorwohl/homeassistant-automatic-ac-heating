@@ -11,6 +11,10 @@ const DATA_FILE = '/data/config.json';
 const LOG_DIR = '/data/logs';
 const MAX_SENSOR_AGE_HOURS = 2;
 const RATE_LIMIT_MINUTES = 5;
+const HEARTBEAT_MINUTES = 15;
+const FAST_WARMUP_DELTA = 0.8;
+const FAST_WARMUP_TEMP = 30;
+const COAST_DELTA = 0.3;
 const token = process.env.SUPERVISOR_TOKEN;
 
 let config = { acs: [], windows: [], master: "", guest: "", zone: "zone.home", schedule: [] };
@@ -20,10 +24,12 @@ let getConfigId = null;
 let getStatesId = null;
 let haTimeZone = 'UTC';
 let evaluateTimeout = null;
+let periodicTimer = null;
 let ws = null;
 let reconnectTimer = null;
 let lastScheduleKeys = {};
 let roomState = {};
+let lastHeartbeatAt = 0;
 
 // Memory tracker to prevent offline notification spam every 60 seconds
 let offlineNotified = new Set();
@@ -41,7 +47,7 @@ function pruneOldLogs() {
   }
 }
 
-function log(...args) {
+function formatLogLine(...args) {
   const timestamp = new Date().toLocaleString('en-GB', {
     timeZone: haTimeZone,
     year: 'numeric',
@@ -52,11 +58,21 @@ function log(...args) {
     second: '2-digit',
     hour12: false
   });
-  const line = `[${timestamp}] ${args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}`;
+  return `[${timestamp}] ${args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}`;
+}
+
+function log(...args) {
+  const line = formatLogLine(...args);
   console.log(line);
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
-    fs.appendFileSync(path.join(LOG_DIR, `${getTodayStr()}.log`), line + '\n');
+    const logPath = path.join(LOG_DIR, `${getTodayStr()}.log`);
+    const isNewFile = !fs.existsSync(logPath);
+    if (isNewFile && !String(args[0]).startsWith('[CONFIG]')) {
+      const header = formatLogLine('[CONFIG] Daily snapshot:', JSON.stringify(config));
+      fs.appendFileSync(logPath, header + '\n');
+    }
+    fs.appendFileSync(logPath, line + '\n');
   } catch (err) {
     console.error('[LOG WRITE ERROR]', err.message);
   }
@@ -72,6 +88,33 @@ if (fs.existsSync(DATA_FILE)) {
 }
 
 // --- Automation Logic Engine ---
+
+/**
+ * Returns a human-readable diff if a monitored entity had a meaningful change, otherwise null.
+ * Filters out attribute-only climate updates (e.g. internal temp/power polls).
+ */
+function describeStateChange(entityId, oldState, newState) {
+  if (entityId.startsWith('climate.')) {
+    const diffs = [];
+    if (oldState?.state !== newState?.state) {
+      diffs.push(`mode ${oldState?.state ?? 'none'}->${newState?.state ?? 'none'}`);
+    }
+    const oldTemp = oldState?.attributes?.temperature;
+    const newTemp = newState?.attributes?.temperature;
+    if (oldTemp !== newTemp) {
+      diffs.push(`temp ${oldTemp ?? 'none'}->${newTemp ?? 'none'}`);
+    }
+    const oldFan = oldState?.attributes?.fan_mode;
+    const newFan = newState?.attributes?.fan_mode;
+    if (oldFan !== newFan) {
+      diffs.push(`fan ${oldFan ?? 'none'}->${newFan ?? 'none'}`);
+    }
+    return diffs.length ? diffs.join(', ') : null;
+  }
+
+  if (oldState?.state === newState?.state) return null;
+  return `${oldState?.state ?? 'none'}->${newState?.state ?? 'none'}`;
+}
 
 /**
  * Sends a service call payload over the Home Assistant WebSocket connection.
@@ -122,6 +165,7 @@ function getSensorError(sensorId) {
 
 /**
  * Calculates a smoothed, rate-limited setpoint using an external room sensor, or falls back to targetTemp.
+ * Uses fast-warmup override in heat mode when room is >= 0.8°C below target, and coasts at 17°C when >= 0.3°C above.
  */
 function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true) {
   const clampedTarget = Math.min(30, Math.max(17, targetTemp));
@@ -148,31 +192,45 @@ function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor
   const step = parseFloat(attributes?.target_temp_step) || 0.5;
   const heatOffset = targetMode === 'heat' ? (parseFloat(acConfig.heat_offset) || 0) : 0;
   const tempMultiplier = parseFloat(acConfig.temp_multiplier) || 1;
+  const rawError = targetTemp - rawRoom;
   const error = targetTemp - room;
-
-  // Shift relative to smoothed internal sensor so the AC actually turns on when room < target
-  const desired = Math.min(30, Math.max(17, internal + heatOffset + error * tempMultiplier));
 
   let nextSetpoint;
   let lastChange;
+  let modeTag = 'cruise';
 
-  if (!sameBlock) {
-    nextSetpoint = Number((Math.round(desired / step) * step).toFixed(1));
-    lastChange = now;
+  if (targetMode === 'heat' && rawError >= FAST_WARMUP_DELTA) {
+    // Fast-warmup override: blast immediately when room is significantly cold
+    nextSetpoint = FAST_WARMUP_TEMP;
+    lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
+    modeTag = 'fast-warmup';
+  } else if (targetMode === 'heat' && rawRoom >= targetTemp + COAST_DELTA) {
+    // Coast/idle: drop to hardware floor once room exceeds target
+    nextSetpoint = 17;
+    lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
+    modeTag = 'coast';
   } else {
-    const minSinceChange = Math.max(0, (now - prev.lastChange) / 60000);
-    if (minSinceChange < RATE_LIMIT_MINUTES) {
-      nextSetpoint = prev.setpoint;
-      lastChange = prev.lastChange;
+    // Inverter cruise band: shift relative to smoothed internal sensor
+    const desired = Math.min(30, Math.max(17, internal + heatOffset + error * tempMultiplier));
+
+    if (!sameBlock || prev.modeTag === 'fast-warmup') {
+      nextSetpoint = Number((Math.round(desired / step) * step).toFixed(1));
+      lastChange = now;
     } else {
-      const maxDelta = (step / RATE_LIMIT_MINUTES) * minSinceChange;
-      const delta = Math.max(-maxDelta, Math.min(maxDelta, desired - prev.setpoint));
-      nextSetpoint = Number((Math.round((prev.setpoint + delta) / step) * step).toFixed(1));
-      lastChange = nextSetpoint !== prev.setpoint ? now : prev.lastChange;
+      const minSinceChange = Math.max(0, (now - prev.lastChange) / 60000);
+      if (minSinceChange < RATE_LIMIT_MINUTES) {
+        nextSetpoint = prev.setpoint;
+        lastChange = prev.lastChange;
+      } else {
+        const maxDelta = (step / RATE_LIMIT_MINUTES) * minSinceChange;
+        const delta = Math.max(-maxDelta, Math.min(maxDelta, desired - prev.setpoint));
+        nextSetpoint = Number((Math.round((prev.setpoint + delta) / step) * step).toFixed(1));
+        lastChange = nextSetpoint !== prev.setpoint ? now : prev.lastChange;
+      }
     }
   }
 
-  roomState[acConfig.entity_id] = { room, internal, setpoint: nextSetpoint, blockTime, lastTick: now, lastChange };
+  roomState[acConfig.entity_id] = { room, internal, rawRoom, rawInternal, setpoint: nextSetpoint, blockTime, lastTick: now, lastChange, modeTag };
   return nextSetpoint;
 }
 
@@ -215,6 +273,9 @@ function evaluateLogic(ws) {
     hourCycle: 'h23'
   });
 
+  const now = Date.now();
+  const isHeartbeat = (now - lastHeartbeatAt) >= HEARTBEAT_MINUTES * 60000;
+
   const isGuest = Boolean(config.guest && states[config.guest]?.state === 'on');
   const rawZone = states[config.zone]?.state;
   const parsedZone = parseFloat(rawZone);
@@ -224,7 +285,9 @@ function evaluateLogic(ws) {
   }
   const zoneCount = isNaN(parsedZone) ? 0 : parsedZone;
   const isHome = Boolean(!config.zone || zoneUnknown || zoneCount > 0 || isGuest);
-  log(`[DEBUG] time=${timeStr} zone=${config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}`);
+  if (isHeartbeat) {
+    log(`[HEARTBEAT] time=${timeStr} zone=${config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}`);
+  }
 
   const openWindows = config.windows.filter(w => states[w]?.state === 'on');
   const anyWindowOpen = openWindows.length > 0;
@@ -253,9 +316,10 @@ function evaluateLogic(ws) {
         title: `🛑 Turning OFF the AC (${timeStr})`,
         message: `Reason: ${reason}`
       });
-    } else {
+    } else if (isHeartbeat) {
       log(`[SKIP] ${reason} (all ACs already off)`);
     }
+    if (isHeartbeat) lastHeartbeatAt = now;
     return;
   }
 
@@ -270,7 +334,7 @@ function evaluateLogic(ws) {
   config.acs.forEach(ac => {
     const target = getTargetBlock(ac.entity_id, timeStr);
     if (!target) {
-      log(`[SKIP] ${ac.entity_id}: no matching schedule block at ${timeStr}`);
+      if (isHeartbeat) log(`[SKIP] ${ac.entity_id}: no matching schedule block at ${timeStr}`);
       return;
     }
 
@@ -278,7 +342,7 @@ function evaluateLogic(ws) {
 
     // Check if the AC is dead/offline
     if (!s || ['unavailable', 'unknown'].includes(s.state)) {
-      log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'})`);
+      if (isHeartbeat) log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'})`);
       if (!offlineNotified.has(ac.entity_id)) {
         offlineAcsToWarn.push(ac.entity_id);
         offlineNotified.add(ac.entity_id); // Log it so we don't spam the warning next minute
@@ -296,7 +360,7 @@ function evaluateLogic(ws) {
       if (s.state !== 'off') {
         log(`[DECISION] ${ac.entity_id}: scheduled off (${target.time}), currently ${s.state} -> turn_off`);
         acsToTurnOff.push(ac.entity_id);
-      } else {
+      } else if (isHeartbeat) {
         log(`[OK] ${ac.entity_id}: scheduled off (${target.time}), already off`);
       }
       return;
@@ -315,11 +379,20 @@ function evaluateLogic(ws) {
     }
 
     const effectiveTemp = getEffectiveTemp(ac, parseFloat(target.temp), target.mode, target.time, !sensorError);
+    const rs = roomState[ac.entity_id];
+    const energyId = ac.entity_id.replace(/^climate\./, 'sensor.').replace(/_climate$/, '') + '_total_energy_consumption';
+    const kwh = states[energyId]?.state;
+    const energyInfo = kwh && !isNaN(parseFloat(kwh)) ? ` kwh=${kwh}` : '';
+
+    const sensorInfo = (rs
+      ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
+      : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + energyInfo;
+    
     const scheduleKey = `${target.time}|${target.mode}|${target.temp}|${target.fan}`;
 
     // SHORT-CIRCUIT: If the AC is off but should be on (or vice versa), flag it immediately.
     if (s.state !== target.mode) {
-      log(`[DECISION] ${ac.entity_id}: mode ${s.state} -> ${target.mode}, temp=${effectiveTemp}°C, fan=${target.fan || 'unchanged'} (block ${target.time})`);
+      log(`[DECISION] ${ac.entity_id}: mode ${s.state} -> ${target.mode}, set=${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}), fan=${target.fan || 'unchanged'} (block ${target.time})`);
       tempUpdates.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
       if (target.fan) fanUpdates.push({ entity_id: ac.entity_id, fan: target.fan });
       lastScheduleKeys[ac.entity_id] = scheduleKey;
@@ -337,12 +410,14 @@ function evaluateLogic(ws) {
     lastScheduleKeys[ac.entity_id] = scheduleKey;
 
     if (!tempMismatch && !fanMismatch) {
-      log(`[OK] ${ac.entity_id}: already ${s.state} ${currentTemp}°C fan=${s.attributes.fan_mode} (block ${target.time})`);
+      if (isHeartbeat) {
+        log(`[OK] ${ac.entity_id}: ${s.state} ${currentTemp}°C fan=${s.attributes.fan_mode} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
+      }
       return;
     }
 
     if (tempMismatch) {
-      log(`[DECISION] ${ac.entity_id}: temp ${currentTemp}°C -> ${effectiveTemp}°C (target ${target.temp}°C, block ${target.time})`);
+      log(`[DECISION] ${ac.entity_id}: temp ${currentTemp}°C -> ${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
       tempUpdates.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
     }
     if (fanMismatch) {
@@ -353,6 +428,8 @@ function evaluateLogic(ws) {
       notifyUpdates.push({ entity_id: ac.entity_id, target });
     }
   });
+
+  if (isHeartbeat) lastHeartbeatAt = now;
 
   // Execute per-AC scheduled turn_off commands
   if (acsToTurnOff.length > 0) {
@@ -421,6 +498,17 @@ function evaluateLogic(ws) {
   }
 }
 
+// --- Periodic Timer Management ---
+
+function resetPeriodicTimer() {
+  if (!token) return;
+  if (periodicTimer) clearInterval(periodicTimer);
+  periodicTimer = setInterval(() => {
+    pruneOldLogs();
+    if (ws && ws.readyState === WebSocket.OPEN) evaluateLogic(ws);
+  }, 60000);
+}
+
 // --- Resilient WebSocket Connection ---
 
 function connectWebSocket() {
@@ -460,12 +548,15 @@ function connectWebSocket() {
         msg.result.forEach(e => { states[e.entity_id] = e; });
         log(`[WS] Loaded initial states for ${msg.result.length} entities.`);
         evaluateLogic(ws);
+        resetPeriodicTimer();
       }
     }
 
     if (msg.type === 'event' && msg.event.event_type === 'state_changed') {
       const entityId = msg.event.data.entity_id;
-      states[entityId] = msg.event.data.new_state;
+      const oldState = msg.event.data.old_state;
+      const newState = msg.event.data.new_state;
+      states[entityId] = newState;
 
       const relevant = [
         config.master,
@@ -476,9 +567,14 @@ function connectWebSocket() {
         ...config.windows
       ];
       if (relevant.includes(entityId)) {
-        log(`[EVENT] Monitored entity changed: ${entityId} -> ${states[entityId]?.state}`);
+        const diff = describeStateChange(entityId, oldState, newState);
+        if (!diff) return;
+        log(`[EVENT] ${entityId}: ${diff}`);
         clearTimeout(evaluateTimeout);
-        evaluateTimeout = setTimeout(() => evaluateLogic(ws), 2000);
+        evaluateTimeout = setTimeout(() => {
+          evaluateLogic(ws);
+          resetPeriodicTimer();
+        }, 2000);
       }
     }
   });
@@ -506,9 +602,13 @@ app.post('/api/config', (req, res) => {
   config.acs = config.acs.filter(ac => ac.entity_id);
   roomState = {};
   lastScheduleKeys = {};
+  lastHeartbeatAt = 0;
   fs.writeFileSync(DATA_FILE, JSON.stringify(config, null, 2));
   log(`[API] Config saved (${config.acs.length} ACs, ${config.schedule.length} schedule blocks):`, JSON.stringify(config, null, 2));
-  if (ws && ws.readyState === WebSocket.OPEN) evaluateLogic(ws);
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    evaluateLogic(ws);
+    resetPeriodicTimer();
+  }
   res.json({ success: true });
 });
 
@@ -543,10 +643,7 @@ const port = process.env.SUPERVISOR_INGRESS_PORT || 8099;
 if (require.main === module) {
   if (token) {
     connectWebSocket();
-    setInterval(() => {
-      pruneOldLogs();
-      if (ws && ws.readyState === WebSocket.OPEN) evaluateLogic(ws);
-    }, 60000);
+    resetPeriodicTimer();
   } else {
     log('[DEV] No SUPERVISOR_TOKEN found — loading mock.json');
     const mock = require('./mock.json');
@@ -558,6 +655,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  describeStateChange,
   getEffectiveTemp,
   getTargetBlock,
   getSensorError,
