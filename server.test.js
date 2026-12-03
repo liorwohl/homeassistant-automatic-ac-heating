@@ -9,7 +9,10 @@ const WINDOW_ID = 'binary_sensor.window_open_sensor_garage';
 
 function resetState() {
   _state.roomState = {};
+  _state.energyState = {};
   _state.lastScheduleKeys = {};
+  _state.offlineSince = {};
+  _state.offlineNotified = new Set();
   _state.config = {
     acs: [{ entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 }],
     windows: [WINDOW_ID],
@@ -29,7 +32,8 @@ function resetState() {
         current_temperature: 19,
         temperature: 17,
         target_temp_step: 0.5,
-        fan_mode: 'auto'
+        fan_mode: 'auto',
+        hvac_action: 'heating'
       }
     },
     [SENSOR_ID]: {
@@ -92,6 +96,22 @@ describe('getEffectiveTemp', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
     const temp = getEffectiveTemp(ac, 17, 'heat', '05:00');
     assert.equal(temp, 17);
+  });
+
+  it('holds setpoint and ignores cold acTemp when hvac_action is defrosting', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
+    const initial = getEffectiveTemp(ac, 17, 'heat', '05:00');
+    assert.equal(initial, 19);
+
+    // Defrost starts: coil temp plunges to 9°C, setpoint and smoothed internal temp must hold
+    _state.roomState[AC_ID].lastTick = Date.now() - 10 * 60_000;
+    _state.roomState[AC_ID].lastChange = Date.now() - 10 * 60_000;
+    _state.states[AC_ID].attributes.current_temperature = 9;
+    _state.states[AC_ID].attributes.hvac_action = 'defrosting';
+
+    assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 19);
+    assert.equal(_state.roomState[AC_ID].modeTag, 'defrost-hold');
+    assert.equal(_state.roomState[AC_ID].internal, 19);
   });
 
   it('ignores heat_offset in cool mode', () => {
@@ -266,17 +286,39 @@ describe('evaluateLogic', () => {
     assert.equal(warns2.length, 1);
   });
 
-  it('skips offline/unavailable AC units without sending climate commands', () => {
+  it('debounces AC offline warnings for 5 minutes before notifying', () => {
     _state.config.acs.push({ entity_id: AC2_ID, temp_sensor: '' });
     _state.states[AC2_ID] = { state: 'unavailable', attributes: { friendly_name: 'Bedroom AC' } };
-    _state.states[AC_ID].attributes.temperature = 17;
+    _state.states[AC_ID].attributes.temperature = 19;
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    // First detection: no offline alert yet
+    evaluateLogic(fakeWs);
+    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('AC Offline')).length, 0);
+
+    // 6 minutes later: alert fires once
+    _state.offlineSince[AC2_ID] = Date.now() - 6 * 60_000;
+    evaluateLogic(fakeWs);
+    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('AC Offline')).length, 1);
+
+    // Next evaluation: still only 1 alert
+    evaluateLogic(fakeWs);
+    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('AC Offline')).length, 1);
+  });
+
+  it('sends set_fan_mode immediately when only fan changed (no temp update)', () => {
+    _state.states[AC_ID].attributes.temperature = 19;
+    _state.states[AC_ID].attributes.fan_mode = 'medium';
+    _state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'heat', fan: 'high' }];
 
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
     evaluateLogic(fakeWs);
-    const setTempCalls = sent.filter(m => m.domain === 'climate' && m.service === 'set_temperature');
-    assert.equal(setTempCalls.length, 1);
-    assert.deepEqual(setTempCalls[0].target.entity_id, [AC_ID]);
+    const fanCalls = sent.filter(m => m.domain === 'climate' && m.service === 'set_fan_mode');
+    assert.equal(fanCalls.length, 1);
+    assert.equal(fanCalls[0].service_data.fan_mode, 'high');
   });
 });

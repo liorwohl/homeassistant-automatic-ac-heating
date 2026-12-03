@@ -12,6 +12,7 @@ const LOG_DIR = '/data/logs';
 const MAX_SENSOR_AGE_HOURS = 2;
 const RATE_LIMIT_MINUTES = 5;
 const HEARTBEAT_MINUTES = 15;
+const OFFLINE_DEBOUNCE_MINUTES = 5;
 const FAST_WARMUP_DELTA = 0.8;
 const FAST_WARMUP_TEMP = 30;
 const COAST_DELTA = 0.3;
@@ -29,7 +30,10 @@ let ws = null;
 let reconnectTimer = null;
 let lastScheduleKeys = {};
 let roomState = {};
+let energyState = {};
+let offlineSince = {};
 let lastHeartbeatAt = 0;
+let wsRetryCount = 0;
 
 // Memory tracker to prevent offline notification spam every 60 seconds
 let offlineNotified = new Set();
@@ -165,7 +169,8 @@ function getSensorError(sensorId) {
 
 /**
  * Calculates a smoothed, rate-limited setpoint using an external room sensor, or falls back to targetTemp.
- * Uses fast-warmup override in heat mode when room is >= 0.8°C below target, and coasts at 17°C when >= 0.3°C above.
+ * Uses fast-warmup override in heat mode when room is >= 0.8°C below target, coasts at 17°C when >= 0.3°C above,
+ * and holds setpoint/smoothing during defrosting (hvac_action === 'defrosting').
  */
 function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true) {
   const clampedTarget = Math.min(30, Math.max(17, targetTemp));
@@ -182,6 +187,13 @@ function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor
   const now = Date.now();
   const prev = roomState[acConfig.entity_id];
   const sameBlock = prev && prev.blockTime === blockTime;
+
+  // Ignore cold coil acTemp readings while the outdoor unit is defrosting
+  if (targetMode === 'heat' && attributes?.hvac_action === 'defrosting' && sameBlock) {
+    roomState[acConfig.entity_id] = { ...prev, rawRoom, rawInternal, lastTick: now, modeTag: 'defrost-hold' };
+    return prev.setpoint;
+  }
+
   const dtMin = sameBlock ? Math.max(0, (now - prev.lastTick) / 60000) : 0;
 
   // Heavy smoothing on both room and AC internal temp (20-min time constant) so coil heat doesn't cause oscillation
@@ -340,17 +352,20 @@ function evaluateLogic(ws) {
 
     const s = states[ac.entity_id];
 
-    // Check if the AC is dead/offline
+    // Check if the AC is dead/offline (debounced by OFFLINE_DEBOUNCE_MINUTES before alerting)
     if (!s || ['unavailable', 'unknown'].includes(s.state)) {
-      if (isHeartbeat) log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'})`);
-      if (!offlineNotified.has(ac.entity_id)) {
+      if (!offlineSince[ac.entity_id]) offlineSince[ac.entity_id] = now;
+      const offlineMs = now - offlineSince[ac.entity_id];
+      if (isHeartbeat) log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'}, ${Math.round(offlineMs / 60000)}m)`);
+      if (offlineMs >= OFFLINE_DEBOUNCE_MINUTES * 60000 && !offlineNotified.has(ac.entity_id)) {
         offlineAcsToWarn.push(ac.entity_id);
-        offlineNotified.add(ac.entity_id); // Log it so we don't spam the warning next minute
+        offlineNotified.add(ac.entity_id);
       }
-      return; // Skip sending standard climate commands to a dead unit
+      return;
     }
 
-    // If it made it here, the AC is online. Clear the offline memory so it can warn again if it drops later.
+    // AC is online: clear offline debounce and notification memory
+    delete offlineSince[ac.entity_id];
     offlineNotified.delete(ac.entity_id);
 
     // Handle per-AC scheduled off period
@@ -380,14 +395,34 @@ function evaluateLogic(ws) {
 
     const effectiveTemp = getEffectiveTemp(ac, parseFloat(target.temp), target.mode, target.time, !sensorError);
     const rs = roomState[ac.entity_id];
-    const energyId = ac.entity_id.replace(/^climate\./, 'sensor.').replace(/_climate$/, '') + '_total_energy_consumption';
-    const kwh = states[energyId]?.state;
-    const energyInfo = kwh && !isNaN(parseFloat(kwh)) ? ` kwh=${kwh}` : '';
 
+    // Estimate average Watts from cumulative kWh delta
+    const energyId = ac.entity_id.replace(/^climate\./, 'sensor.').replace(/_climate$/, '') + '_total_energy_consumption';
+    const rawKwh = parseFloat(states[energyId]?.state);
+    let energyInfo = '';
+    if (!isNaN(rawKwh)) {
+      const prevE = energyState[ac.entity_id];
+      let avgW = prevE?.avgW ?? null;
+      if (prevE) {
+        const dtHours = (now - prevE.ts) / 3600000;
+        const dKwh = rawKwh - prevE.kwh;
+        if (dKwh > 0 && dtHours >= 1 / 60) {
+          avgW = Math.round((dKwh / dtHours) * 1000);
+          energyState[ac.entity_id] = { kwh: rawKwh, ts: now, avgW };
+        } else if (dKwh === 0 && dtHours >= 5 / 60) {
+          avgW = 0;
+        }
+      } else {
+        energyState[ac.entity_id] = { kwh: rawKwh, ts: now, avgW: null };
+      }
+      energyInfo = ` kwh=${rawKwh}${avgW !== null ? ` (~${avgW}W)` : ''}`;
+    }
+
+    const actionInfo = s.attributes.hvac_action ? ` action=${s.attributes.hvac_action}` : '';
     const sensorInfo = (rs
       ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
-      : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + energyInfo;
-    
+      : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + actionInfo + energyInfo;
+
     const scheduleKey = `${target.time}|${target.mode}|${target.temp}|${target.fan}`;
 
     // SHORT-CIRCUIT: If the AC is off but should be on (or vice versa), flag it immediately.
@@ -455,17 +490,21 @@ function evaluateLogic(ws) {
       });
     });
 
-    // Command 2: Fan Speed (Only for ACs that changed mode or have a fan mismatch)
-    if (fanUpdates.length > 0) {
-      // 3-second stagger to prevent dropped commands on Midea hardware
-      setTimeout(() => {
-        fanUpdates.forEach(({ entity_id, fan }) => {
-          callService(ws, 'climate', 'set_fan_mode', [entity_id], {
-            fan_mode: fan
-          });
-        });
-      }, 3000);
-    }
+    // Command 2: Fan Speed (Staggered 3s only when temp was also sent to the same AC)
+    const tempUpdateSet = new Set(tempUpdates.map(a => a.entity_id));
+    fanUpdates.forEach(({ entity_id, fan }) => {
+      const sendFan = () => {
+        const s = states[entity_id];
+        if (s && s.state !== 'off' && s.attributes?.fan_mode !== fan) {
+          callService(ws, 'climate', 'set_fan_mode', [entity_id], { fan_mode: fan });
+        }
+      };
+      if (tempUpdateSet.has(entity_id)) {
+        setTimeout(sendFan, 3000).unref();
+      } else {
+        sendFan();
+      }
+    });
 
     // Notify on any schedule or mode transition (skipping silent dynamic temp tweaks)
     if (notifyUpdates.length > 0) {
@@ -512,11 +551,18 @@ function resetPeriodicTimer() {
 // --- Resilient WebSocket Connection ---
 
 function connectWebSocket() {
-  log('[WS] Attempting connection to Home Assistant...');
+  if (wsRetryCount === 0) {
+    log('[WS] Attempting connection to Home Assistant...');
+  }
   ws = new WebSocket('ws://supervisor/core/websocket');
 
   ws.on('open', () => {
-    log('[WS] Connected! Sending authentication token...');
+    if (wsRetryCount > 0) {
+      log(`[WS] Reconnected after ${wsRetryCount} failed attempt(s). Sending authentication token...`);
+      wsRetryCount = 0;
+    } else {
+      log('[WS] Connected! Sending authentication token...');
+    }
     ws.send(JSON.stringify({ type: 'auth', access_token: token }));
     if (reconnectTimer) clearTimeout(reconnectTimer);
   });
@@ -580,11 +626,16 @@ function connectWebSocket() {
   });
 
   ws.on('error', (err) => {
-    log('[WS ERROR]', err.message);
+    if (wsRetryCount === 0) {
+      log('[WS ERROR]', err.message);
+    }
   });
 
-  ws.on('close', (code, reason) => {
-    log(`[WS] Connection closed (${code}). Reconnecting in 5 seconds...`);
+  ws.on('close', (code) => {
+    if (wsRetryCount === 0) {
+      log(`[WS] Connection closed (${code}). Reconnecting every 5 seconds...`);
+    }
+    wsRetryCount++;
     ws = null;
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connectWebSocket, 5000);
@@ -667,7 +718,13 @@ module.exports = {
     set states(v) { states = v; },
     get roomState() { return roomState; },
     set roomState(v) { roomState = v; },
+    get energyState() { return energyState; },
+    set energyState(v) { energyState = v; },
     get lastScheduleKeys() { return lastScheduleKeys; },
-    set lastScheduleKeys(v) { lastScheduleKeys = v; }
+    set lastScheduleKeys(v) { lastScheduleKeys = v; },
+    get offlineSince() { return offlineSince; },
+    set offlineSince(v) { offlineSince = v; },
+    get offlineNotified() { return offlineNotified; },
+    set offlineNotified(v) { offlineNotified = v; }
   }
 };
