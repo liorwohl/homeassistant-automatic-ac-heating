@@ -1,6 +1,6 @@
-const { describe, it, beforeEach } = require('node:test');
-const assert = require('node:assert/strict');
-const { describeStateChange, getEffectiveTemp, getTargetBlock, getSensorError, evaluateLogic, _state } = require('./server.js');
+import { describe, it, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { describeStateChange, getEffectiveTemp, getTargetBlock, getSensorError, evaluateLogic, state } from './server.js';
 
 const AC_ID = 'climate.152832117696006_climate';
 const AC2_ID = 'climate.153931629323181_climate';
@@ -8,12 +8,12 @@ const SENSOR_ID = 'sensor.temp_humid_livingroom_temprature';
 const WINDOW_ID = 'binary_sensor.window_open_sensor_garage';
 
 function resetState() {
-  _state.roomState = {};
-  _state.energyState = {};
-  _state.lastScheduleKeys = {};
-  _state.offlineSince = {};
-  _state.offlineNotified = new Set();
-  _state.config = {
+  state.roomState = {};
+  state.energyState = {};
+  state.lastScheduleKeys = {};
+  state.offlineSince = {};
+  state.offlineNotified = new Set();
+  state.config = {
     acs: [{ entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 }],
     windows: [WINDOW_ID],
     master: 'input_boolean.master',
@@ -21,7 +21,7 @@ function resetState() {
     zone: 'zone.home',
     schedule: [{ time: '05:00', ac: 'all', temp: 17, mode: 'heat', fan: 'auto' }]
   };
-  _state.states = {
+  state.states = {
     'input_boolean.master': { state: 'on' },
     'zone.home': { state: '1' },
     [WINDOW_ID]: { state: 'off', attributes: { friendly_name: 'Garage Window' } },
@@ -74,25 +74,25 @@ describe('getEffectiveTemp', () => {
   });
 
   it('triggers fast-warmup override (30°C) immediately when room is >= 0.8°C below target', () => {
-    _state.states[SENSOR_ID].state = '16.0';
+    state.states[SENSOR_ID].state = '16.0';
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 30);
   });
 
   it('hands back to proportional cruise cleanly once room warms within 0.8°C of target', () => {
-    _state.states[SENSOR_ID].state = '15.5';
+    state.states[SENSOR_ID].state = '15.5';
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 30);
 
     // Room warms to 16.5°C (within 0.8°C of 17°C): drops out of fast-warmup into cruise band
-    _state.states[SENSOR_ID].state = '16.5';
-    _state.roomState[AC_ID].lastTick = Date.now() - 20 * 60_000;
+    state.states[SENSOR_ID].state = '16.5';
+    state.roomState[AC_ID].lastTick = Date.now() - 20 * 60000;
     const cruiseTemp = getEffectiveTemp(ac, 17, 'heat', '05:00');
     assert.ok(cruiseTemp < 30 && cruiseTemp >= 17);
   });
 
   it('idles/drops to 17°C once room reaches target + 0.3°C', () => {
-    _state.states[SENSOR_ID].state = '17.5';
+    state.states[SENSOR_ID].state = '17.5';
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
     const temp = getEffectiveTemp(ac, 17, 'heat', '05:00');
     assert.equal(temp, 17);
@@ -104,20 +104,20 @@ describe('getEffectiveTemp', () => {
     assert.equal(initial, 19);
 
     // Defrost starts: coil temp plunges to 9°C, setpoint and smoothed internal temp must hold
-    _state.roomState[AC_ID].lastTick = Date.now() - 10 * 60_000;
-    _state.roomState[AC_ID].lastChange = Date.now() - 10 * 60_000;
-    _state.states[AC_ID].attributes.current_temperature = 9;
-    _state.states[AC_ID].attributes.hvac_action = 'defrosting';
+    state.roomState[AC_ID].lastTick = Date.now() - 10 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 10 * 60000;
+    state.states[AC_ID].attributes.current_temperature = 9;
+    state.states[AC_ID].attributes.hvac_action = 'defrosting';
 
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 19);
-    assert.equal(_state.roomState[AC_ID].modeTag, 'defrost-hold');
-    assert.equal(_state.roomState[AC_ID].internal, 19);
+    assert.equal(state.roomState[AC_ID].modeTag, 'defrost-hold');
+    assert.equal(state.roomState[AC_ID].internal, 19);
   });
 
   it('ignores heat_offset in cool mode', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 2 };
-    _state.states[SENSOR_ID].state = '25.0';
-    _state.states[AC_ID].attributes.current_temperature = 24;
+    state.states[SENSOR_ID].state = '25.0';
+    state.states[AC_ID].attributes.current_temperature = 24;
     const temp = getEffectiveTemp(ac, 24, 'cool', '12:00');
     assert.equal(temp, 22);
   });
@@ -128,14 +128,14 @@ describe('getEffectiveTemp', () => {
     assert.equal(first, 21);
 
     // 1 minute later: internal coil spikes to 29°C, setpoint must hold at 21°C
-    _state.roomState[AC_ID].lastTick = Date.now() - 60_000;
-    _state.roomState[AC_ID].lastChange = Date.now() - 60_000;
-    _state.states[AC_ID].attributes.current_temperature = 29;
+    state.roomState[AC_ID].lastTick = Date.now() - 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 60000;
+    state.states[AC_ID].attributes.current_temperature = 29;
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 21);
 
     // 5 minutes after initial change: allowed to step by at most 0.5°C
-    _state.roomState[AC_ID].lastTick = Date.now() - 4 * 60_000;
-    _state.roomState[AC_ID].lastChange = Date.now() - 5 * 60_000;
+    state.roomState[AC_ID].lastTick = Date.now() - 4 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 5 * 60000;
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 21.5);
   });
 
@@ -143,14 +143,14 @@ describe('getEffectiveTemp', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: 0, temp_multiplier: 2 };
     getEffectiveTemp(ac, 17, 'heat', '05:00');
 
-    _state.states[SENSOR_ID].state = '20.5';
-    _state.states[AC_ID].attributes.current_temperature = 20;
+    state.states[SENSOR_ID].state = '20.5';
+    state.states[AC_ID].attributes.current_temperature = 20;
     const nextBlockTemp = getEffectiveTemp(ac, 21, 'heat', '09:30');
     assert.equal(nextBlockTemp, 21);
   });
 
   it('falls back to clamped targetTemp when room or internal sensor is invalid', () => {
-    _state.states[SENSOR_ID].state = 'unavailable';
+    state.states[SENSOR_ID].state = 'unavailable';
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
     assert.equal(getEffectiveTemp(ac, 15, 'heat', '05:00'), 17);
     assert.equal(getEffectiveTemp(ac, 33, 'heat', '05:00'), 30);
@@ -159,7 +159,7 @@ describe('getEffectiveTemp', () => {
 
 describe('getTargetBlock', () => {
   beforeEach(() => {
-    _state.config.schedule = [
+    state.config.schedule = [
       { time: '05:00', ac: 'all', temp: 17, mode: 'heat', fan: 'auto' },
       { time: '09:30', ac: 'all', temp: 21, mode: 'heat', fan: 'auto' },
       { time: '09:30', ac: AC_ID, temp: 22.5, mode: 'heat', fan: 'low' },
@@ -188,11 +188,11 @@ describe('getSensorError', () => {
   });
 
   it('returns error string when sensor is stale (>2h) or unavailable', () => {
-    _state.states[SENSOR_ID].last_reported = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
+    state.states[SENSOR_ID].last_reported = new Date(Date.now() - 3 * 3600000).toISOString();
     assert.ok(getSensorError(SENSOR_ID));
 
-    _state.states[SENSOR_ID].last_reported = new Date().toISOString();
-    _state.states[SENSOR_ID].state = 'unavailable';
+    state.states[SENSOR_ID].last_reported = new Date().toISOString();
+    state.states[SENSOR_ID].state = 'unavailable';
     assert.ok(getSensorError(SENSOR_ID));
   });
 });
@@ -201,7 +201,7 @@ describe('evaluateLogic', () => {
   beforeEach(resetState);
 
   it('skips evaluation when master toggle is off', () => {
-    _state.states['input_boolean.master'].state = 'off';
+    state.states['input_boolean.master'].state = 'off';
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
@@ -210,7 +210,7 @@ describe('evaluateLogic', () => {
   });
 
   it('turns off active ACs when zone.home is 0 and guest mode is off', () => {
-    _state.states['zone.home'].state = '0';
+    state.states['zone.home'].state = '0';
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
@@ -222,7 +222,7 @@ describe('evaluateLogic', () => {
   });
 
   it('does not falsely shut down when zone.home is unavailable or unknown', () => {
-    _state.states['zone.home'].state = 'unavailable';
+    state.states['zone.home'].state = 'unavailable';
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
@@ -233,9 +233,9 @@ describe('evaluateLogic', () => {
   });
 
   it('keeps ACs running when zone.home is 0 if guest mode is on', () => {
-    _state.config.guest = 'input_boolean.guest';
-    _state.states['zone.home'].state = '0';
-    _state.states['input_boolean.guest'] = { state: 'on' };
+    state.config.guest = 'input_boolean.guest';
+    state.states['zone.home'].state = '0';
+    state.states['input_boolean.guest'] = { state: 'on' };
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
@@ -246,7 +246,7 @@ describe('evaluateLogic', () => {
   });
 
   it('turns off active ACs when a monitored window is open', () => {
-    _state.states[WINDOW_ID].state = 'on';
+    state.states[WINDOW_ID].state = 'on';
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
@@ -258,7 +258,7 @@ describe('evaluateLogic', () => {
   });
 
   it('turns off an AC when its active schedule block has mode "off"', () => {
-    _state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'off', fan: 'auto' }];
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'off', fan: 'auto' }];
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
@@ -270,8 +270,8 @@ describe('evaluateLogic', () => {
   });
 
   it('falls back to clamped targetTemp and warns once when external sensor is stale', () => {
-    _state.states[SENSOR_ID].last_reported = new Date(Date.now() - 4 * 3600 * 1000).toISOString();
-    _state.states[AC_ID].attributes.temperature = 19;
+    state.states[SENSOR_ID].last_reported = new Date(Date.now() - 4 * 3600000).toISOString();
+    state.states[AC_ID].attributes.temperature = 19;
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
@@ -287,9 +287,9 @@ describe('evaluateLogic', () => {
   });
 
   it('debounces AC offline warnings for 5 minutes before notifying', () => {
-    _state.config.acs.push({ entity_id: AC2_ID, temp_sensor: '' });
-    _state.states[AC2_ID] = { state: 'unavailable', attributes: { friendly_name: 'Bedroom AC' } };
-    _state.states[AC_ID].attributes.temperature = 19;
+    state.config.acs.push({ entity_id: AC2_ID, temp_sensor: '' });
+    state.states[AC2_ID] = { state: 'unavailable', attributes: { friendly_name: 'Bedroom AC' } };
+    state.states[AC_ID].attributes.temperature = 19;
 
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
@@ -299,7 +299,7 @@ describe('evaluateLogic', () => {
     assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('AC Offline')).length, 0);
 
     // 6 minutes later: alert fires once
-    _state.offlineSince[AC2_ID] = Date.now() - 6 * 60_000;
+    state.offlineSince[AC2_ID] = Date.now() - 6 * 60000;
     evaluateLogic(fakeWs);
     assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('AC Offline')).length, 1);
 
@@ -309,9 +309,9 @@ describe('evaluateLogic', () => {
   });
 
   it('sends set_fan_mode immediately when only fan changed (no temp update)', () => {
-    _state.states[AC_ID].attributes.temperature = 19;
-    _state.states[AC_ID].attributes.fan_mode = 'medium';
-    _state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'heat', fan: 'high' }];
+    state.states[AC_ID].attributes.temperature = 19;
+    state.states[AC_ID].attributes.fan_mode = 'medium';
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'heat', fan: 'high' }];
 
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };

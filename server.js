@@ -1,12 +1,14 @@
-const fs = require('fs');
-const path = require('path');
-const express = require('express');
-const WebSocket = require('ws');
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import WebSocket from 'ws';
 
+// Web server setup and static UI files
 const app = express();
 app.use(express.json());
-app.use(express.static(__dirname));
+app.use(express.static(import.meta.dirname));
 
+// File paths, timing limits, and heating thresholds
 const DATA_FILE = '/data/config.json';
 const LOG_DIR = '/data/logs';
 const MAX_SENSOR_AGE_HOURS = 2;
@@ -18,8 +20,18 @@ const FAST_WARMUP_TEMP = 30;
 const COAST_DELTA = 0.3;
 const token = process.env.SUPERVISOR_TOKEN;
 
-let config = { acs: [], windows: [], master: "", guest: "", zone: "zone.home", schedule: [] };
-let states = {};
+// Shared state used by the automation and unit tests
+export const state = {
+  config: { acs: [], windows: [], master: '', guest: '', zone: 'zone.home', schedule: [] },
+  states: {},
+  roomState: {},
+  energyState: {},
+  lastScheduleKeys: {},
+  offlineSince: {},
+  offlineNotified: new Set() // Memory tracker to prevent offline notification spam every 60 seconds
+};
+
+// WebSocket, timer, and entity-tracking variables
 let msgId = 1;
 let getConfigId = null;
 let getStatesId = null;
@@ -28,29 +40,42 @@ let evaluateTimeout = null;
 let periodicTimer = null;
 let ws = null;
 let reconnectTimer = null;
-let lastScheduleKeys = {};
-let roomState = {};
-let energyState = {};
-let offlineSince = {};
 let lastHeartbeatAt = 0;
 let wsRetryCount = 0;
+let relevantEntities = new Set();
 
-// Memory tracker to prevent offline notification spam every 60 seconds
-let offlineNotified = new Set();
+// Rebuild the set of entity IDs that should trigger a re-check when they change
+function rebuildRelevantEntities() {
+  relevantEntities = new Set([
+    state.config.master,
+    state.config.guest,
+    state.config.zone,
+    ...state.config.acs.map(ac => ac.entity_id),
+    ...state.config.acs.map(ac => ac.temp_sensor),
+    ...state.config.windows
+  ].filter(Boolean));
+}
 
+// Current date string (YYYY-MM-DD) in Home Assistant's timezone
 function getTodayStr() {
   return new Date().toLocaleDateString('en-CA', { timeZone: haTimeZone });
 }
 
+// Delete log files older than 7 days
 function pruneOldLogs() {
-  if (!fs.existsSync(LOG_DIR)) return;
+  if (!fs.existsSync(LOG_DIR)) {
+    return;
+  }
   const cutoff = Date.now() - 7 * 86400000;
   for (const f of fs.readdirSync(LOG_DIR)) {
     const t = Date.parse(`${f.replace(/\.log$/, '')}T00:00:00Z`);
-    if (!isNaN(t) && t < cutoff) fs.unlinkSync(path.join(LOG_DIR, f));
+    if (!Number.isNaN(t) && t < cutoff) {
+      fs.unlinkSync(path.join(LOG_DIR, f));
+    }
   }
 }
 
+// Format a log entry with local 24-hour timestamp
 function formatLogLine(...args) {
   const timestamp = new Date().toLocaleString('en-GB', {
     timeZone: haTimeZone,
@@ -65,39 +90,38 @@ function formatLogLine(...args) {
   return `[${timestamp}] ${args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}`;
 }
 
+// Print to console and append to today's log file when running inside Home Assistant
 function log(...args) {
   const line = formatLogLine(...args);
   console.log(line);
+  if (!token) {
+    return;
+  }
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
     const logPath = path.join(LOG_DIR, `${getTodayStr()}.log`);
     const isNewFile = !fs.existsSync(logPath);
     if (isNewFile && !String(args[0]).startsWith('[CONFIG]')) {
-      const header = formatLogLine('[CONFIG] Daily snapshot:', JSON.stringify(config));
-      fs.appendFileSync(logPath, header + '\n');
+      const header = formatLogLine('[CONFIG] Daily snapshot:', JSON.stringify(state.config));
+      fs.appendFileSync(logPath, `${header}\n`);
     }
-    fs.appendFileSync(logPath, line + '\n');
+    fs.appendFileSync(logPath, `${line}\n`);
   } catch (err) {
     console.error('[LOG WRITE ERROR]', err.message);
   }
 }
 
-pruneOldLogs();
-
+// Load saved config from disk on startup
 if (fs.existsSync(DATA_FILE)) {
-  config = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-  log('[CONFIG] Loaded:', JSON.stringify(config, null, 2));
+  state.config = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+  log('[CONFIG] Loaded:', JSON.stringify(state.config, null, 2));
 } else {
-  log('[CONFIG] No config file found, using defaults:', JSON.stringify(config, null, 2));
+  log('[CONFIG] No config file found, using defaults:', JSON.stringify(state.config, null, 2));
 }
+rebuildRelevantEntities();
 
-// --- Automation Logic Engine ---
-
-/**
- * Returns a human-readable diff if a monitored entity had a meaningful change, otherwise null.
- * Filters out attribute-only climate updates (e.g. internal temp/power polls).
- */
-function describeStateChange(entityId, oldState, newState) {
+// Return a short diff string when a watched entity changes, or null for noisy attribute updates
+export function describeStateChange(entityId, oldState, newState) {
   if (entityId.startsWith('climate.')) {
     const diffs = [];
     if (oldState?.state !== newState?.state) {
@@ -116,94 +140,119 @@ function describeStateChange(entityId, oldState, newState) {
     return diffs.length ? diffs.join(', ') : null;
   }
 
-  if (oldState?.state === newState?.state) return null;
+  if (oldState?.state === newState?.state) {
+    return null;
+  }
   return `${oldState?.state ?? 'none'}->${newState?.state ?? 'none'}`;
 }
 
-/**
- * Sends a service call payload over the Home Assistant WebSocket connection.
- */
+// Send a service call to Home Assistant over WebSocket
 function callService(ws, domain, service, entityIds, data = {}) {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     log(`[ERROR] Cannot send ${domain}.${service} - WebSocket is disconnected!`);
     return;
   }
-  const payload = { id: msgId++, type: 'call_service', domain, service, service_data: data };
-  if (entityIds && entityIds.length > 0) Object.assign(payload, { target: { entity_id: entityIds } });
+  const payload = {
+    id: msgId++,
+    type: 'call_service',
+    domain,
+    service,
+    service_data: data,
+    ...(entityIds?.length ? { target: { entity_id: entityIds } } : {})
+  };
   log(`[ACTION] Calling ${domain}.${service} on ${entityIds ? entityIds.join(', ') : 'all'} ${Object.keys(data).length ? JSON.stringify(data) : ''}`);
   ws.send(JSON.stringify(payload));
 }
 
-/**
- * Ensures prompt_tone is turned off before sending commands to the given AC entities.
- */
+// Mute the AC beep (prompt_tone) before sending commands
 function ensureSilent(ws, acEntityIds) {
   const switchesToMute = acEntityIds
-    .map(id => id.replace(/^climate\./, 'switch.').replace(/_climate$/, '') + '_prompt_tone')
-    .filter(switchId => states[switchId] && states[switchId].state !== 'off');
+    .map(id => `${id.replace(/^climate\./, 'switch.').replace(/_climate$/, '')}_prompt_tone`)
+    .filter(switchId => state.states[switchId] && state.states[switchId].state !== 'off');
 
   if (switchesToMute.length > 0) {
     callService(ws, 'switch', 'turn_off', switchesToMute);
   }
 }
 
-/**
- * Returns an error string if the external room sensor is unavailable or stale, otherwise null.
- */
-function getSensorError(sensorId) {
-  const sensor = states[sensorId];
-  const lastTimestamp = sensor?.last_reported || sensor?.last_updated;
-  // Convert millisecond difference to hours (60 min * 60 sec * 1000 ms)
-  const ageInHours = lastTimestamp ? (Date.now() - Date.parse(lastTimestamp)) / (60 * 60 * 1000) : Infinity;
+// Estimate average Watts from cumulative kWh readings for log output
+function getEnergyInfo(acEntityId, now) {
+  const energyId = `${acEntityId.replace(/^climate\./, 'sensor.').replace(/_climate$/, '')}_total_energy_consumption`;
+  const rawKwh = Number.parseFloat(state.states[energyId]?.state);
+  if (Number.isNaN(rawKwh)) {
+    return '';
+  }
 
-  if (sensor && !isNaN(parseFloat(sensor.state)) && ageInHours <= MAX_SENSOR_AGE_HOURS) return null;
+  const prevE = state.energyState[acEntityId];
+  let avgW = prevE?.avgW ?? null;
+  if (prevE) {
+    const dtHours = (now - prevE.ts) / 3600000;
+    const dKwh = rawKwh - prevE.kwh;
+    if (dKwh > 0 && dtHours >= 1 / 60) {
+      avgW = Math.round((dKwh / dtHours) * 1000);
+      state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW };
+    } else if (dKwh === 0 && dtHours >= 5 / 60) {
+      avgW = 0;
+    }
+  } else {
+    state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW: null };
+  }
+  return ` kwh=${rawKwh}${avgW !== null ? ` (~${avgW}W)` : ''}`;
+}
+
+// Check if an external room temp sensor is missing, non-numeric, or older than 2 hours
+export function getSensorError(sensorId) {
+  const sensor = state.states[sensorId];
+  const lastTimestamp = sensor?.last_reported || sensor?.last_updated;
+  const ageInHours = lastTimestamp ? (Date.now() - Date.parse(lastTimestamp)) / 3600000 : Infinity;
+
+  if (sensor && !Number.isNaN(Number.parseFloat(sensor.state)) && ageInHours <= MAX_SENSOR_AGE_HOURS) {
+    return null;
+  }
 
   const name = sensor?.attributes?.friendly_name || sensorId;
   const lastUpdated = lastTimestamp
     ? new Date(lastTimestamp).toLocaleString('en-GB', { timeZone: haTimeZone, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
     : 'unknown';
-  const hoursAgo = isFinite(ageInHours) ? ageInHours.toFixed(1) : '?';
+  const hoursAgo = Number.isFinite(ageInHours) ? ageInHours.toFixed(1) : '?';
 
   return `${name} (state: ${sensor?.state || 'missing'}, last update: ${lastUpdated}, ${hoursAgo}h ago)`;
 }
 
-/**
- * Calculates a smoothed, rate-limited setpoint using an external room sensor, or falls back to targetTemp.
- * Uses fast-warmup override in heat mode when room is >= 0.8°C below target, coasts at 17°C when >= 0.3°C above,
- * and holds setpoint/smoothing during defrosting (hvac_action === 'defrosting').
- */
-function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true) {
+// Calculate the AC setpoint from the room sensor (fast-warmup, coast, cruise, or defrost hold)
+export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true) {
   const clampedTarget = Math.min(30, Math.max(17, targetTemp));
-  if (!acConfig.temp_sensor || !useSensor) return clampedTarget;
+  if (!acConfig.temp_sensor || !useSensor) {
+    return clampedTarget;
+  }
 
-  const attributes = states[acConfig.entity_id]?.attributes;
-  const rawRoom = parseFloat(states[acConfig.temp_sensor]?.state);
-  const rawInternal = parseFloat(attributes?.current_temperature);
-  if (isNaN(rawRoom) || isNaN(rawInternal)) {
+  const attributes = state.states[acConfig.entity_id]?.attributes;
+  const rawRoom = Number.parseFloat(state.states[acConfig.temp_sensor]?.state);
+  const rawInternal = Number.parseFloat(attributes?.current_temperature);
+  if (Number.isNaN(rawRoom) || Number.isNaN(rawInternal)) {
     log(`[FALLBACK] ${acConfig.entity_id}: invalid temp reading (room=${rawRoom}, internal=${rawInternal}), using ${clampedTarget}°C`);
     return clampedTarget;
   }
 
   const now = Date.now();
-  const prev = roomState[acConfig.entity_id];
-  const sameBlock = prev && prev.blockTime === blockTime;
+  const prev = state.roomState[acConfig.entity_id];
+  const sameBlock = prev?.blockTime === blockTime;
 
-  // Ignore cold coil acTemp readings while the outdoor unit is defrosting
+  // Hold setpoint during defrost so cold coil temps don't drag it down
   if (targetMode === 'heat' && attributes?.hvac_action === 'defrosting' && sameBlock) {
-    roomState[acConfig.entity_id] = { ...prev, rawRoom, rawInternal, lastTick: now, modeTag: 'defrost-hold' };
+    state.roomState[acConfig.entity_id] = { ...prev, rawRoom, rawInternal, lastTick: now, modeTag: 'defrost-hold' };
     return prev.setpoint;
   }
 
+  // Smooth room and internal AC temps over a 20-minute window
   const dtMin = sameBlock ? Math.max(0, (now - prev.lastTick) / 60000) : 0;
-
-  // Heavy smoothing on both room and AC internal temp (20-min time constant) so coil heat doesn't cause oscillation
   const alpha = sameBlock ? Math.min(1, dtMin / 20) : 1;
   const room = sameBlock ? prev.room + alpha * (rawRoom - prev.room) : rawRoom;
   const internal = sameBlock ? prev.internal + alpha * (rawInternal - prev.internal) : rawInternal;
 
-  const step = parseFloat(attributes?.target_temp_step) || 0.5;
-  const heatOffset = targetMode === 'heat' ? (parseFloat(acConfig.heat_offset) || 0) : 0;
-  const tempMultiplier = parseFloat(acConfig.temp_multiplier) || 1;
+  const step = Number.parseFloat(attributes?.target_temp_step) || 0.5;
+  const heatOffset = targetMode === 'heat' ? (Number.parseFloat(acConfig.heat_offset) || 0) : 0;
+  const tempMultiplier = Number.parseFloat(acConfig.temp_multiplier) || 1;
   const rawError = targetTemp - rawRoom;
   const error = targetTemp - room;
 
@@ -212,17 +261,17 @@ function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor
   let modeTag = 'cruise';
 
   if (targetMode === 'heat' && rawError >= FAST_WARMUP_DELTA) {
-    // Fast-warmup override: blast immediately when room is significantly cold
+    // Blast at 30°C when room is at least 0.8°C below target
     nextSetpoint = FAST_WARMUP_TEMP;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'fast-warmup';
   } else if (targetMode === 'heat' && rawRoom >= targetTemp + COAST_DELTA) {
-    // Coast/idle: drop to hardware floor once room exceeds target
+    // Drop to 17°C floor once room is at least 0.3°C above target
     nextSetpoint = 17;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'coast';
   } else {
-    // Inverter cruise band: shift relative to smoothed internal sensor
+    // Cruise band: adjust relative to smoothed AC temp, max 0.5°C per 5 minutes
     const desired = Math.min(30, Math.max(17, internal + heatOffset + error * tempMultiplier));
 
     if (!sameBlock || prev.modeTag === 'fast-warmup') {
@@ -242,42 +291,41 @@ function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor
     }
   }
 
-  roomState[acConfig.entity_id] = { room, internal, rawRoom, rawInternal, setpoint: nextSetpoint, blockTime, lastTick: now, lastChange, modeTag };
+  state.roomState[acConfig.entity_id] = { room, internal, rawRoom, rawInternal, setpoint: nextSetpoint, blockTime, lastTick: now, lastChange, modeTag };
   return nextSetpoint;
 }
 
-/**
- * Determines the active schedule block for a specific AC based on the current time.
- * Specific AC blocks take precedence over 'all' blocks at the exact same time.
- */
-function getTargetBlock(acEntityId, timeStr) {
-  const matching = config.schedule.filter(block => block.ac === 'all' || block.ac === acEntityId);
-  if (!matching.length) return null;
+// Find the active schedule block for an AC at the given HH:MM time (specific AC beats 'all')
+export function getTargetBlock(acEntityId, timeStr) {
+  const matching = state.config.schedule.filter(block => block.ac === 'all' || block.ac === acEntityId);
+  if (!matching.length) {
+    return null;
+  }
 
-  const isSpecific = block => block.ac !== 'all' ? 1 : 0;
+  const isSpecific = block => (block.ac !== 'all' ? 1 : 0);
   matching.sort((a, b) => a.time.localeCompare(b.time) || (isSpecific(a) - isSpecific(b)));
 
-  let target = matching[matching.length - 1];
+  let target = matching.at(-1);
   for (const block of matching) {
-    if (block.time <= timeStr) target = block;
+    if (block.time <= timeStr) {
+      target = block;
+    }
   }
   return target;
 }
 
-/**
- * Core rules engine. Evaluates presence, window sensors, and schedules to determine required AC states.
- */
-function evaluateLogic(ws) {
-  if (config.master && (!states[config.master] || states[config.master].state !== 'on')) {
-    log(`[SKIP] Master toggle (${config.master}) is ${states[config.master]?.state || 'missing'}`);
+// Main check: verify master switch, presence, windows, and schedule, then send AC commands
+export function evaluateLogic(ws) {
+  if (state.config.master && state.states[state.config.master]?.state !== 'on') {
+    log(`[SKIP] Master toggle (${state.config.master}) is ${state.states[state.config.master]?.state || 'missing'}`);
     return;
   }
-  if (!config.schedule.length) {
+  if (!state.config.schedule.length) {
     log('[SKIP] Schedule is empty');
     return;
   }
 
-  // Resolve current time using Home Assistant's timezone to prevent Docker UTC offsets
+  // Current HH:MM in Home Assistant's timezone
   const timeStr = new Date().toLocaleTimeString('en-GB', {
     timeZone: haTimeZone,
     hour: '2-digit',
@@ -288,36 +336,37 @@ function evaluateLogic(ws) {
   const now = Date.now();
   const isHeartbeat = (now - lastHeartbeatAt) >= HEARTBEAT_MINUTES * 60000;
 
-  const isGuest = Boolean(config.guest && states[config.guest]?.state === 'on');
-  const rawZone = states[config.zone]?.state;
-  const parsedZone = parseFloat(rawZone);
-  const zoneUnknown = Boolean(config.zone && isNaN(parsedZone));
+  // Check if anyone is home (assume home if zone sensor is unavailable)
+  const isGuest = Boolean(state.config.guest && state.states[state.config.guest]?.state === 'on');
+  const rawZone = state.states[state.config.zone]?.state;
+  const parsedZone = Number.parseFloat(rawZone);
+  const zoneUnknown = Boolean(state.config.zone && Number.isNaN(parsedZone));
   if (zoneUnknown) {
-    log(`[WARN] Zone (${config.zone}) state is ${rawZone ?? 'missing'} — assuming home`);
+    log(`[WARN] Zone (${state.config.zone}) state is ${rawZone ?? 'missing'} — assuming home`);
   }
-  const zoneCount = isNaN(parsedZone) ? 0 : parsedZone;
-  const isHome = Boolean(!config.zone || zoneUnknown || zoneCount > 0 || isGuest);
+  const zoneCount = Number.isNaN(parsedZone) ? 0 : parsedZone;
+  const isHome = Boolean(!state.config.zone || zoneUnknown || zoneCount > 0 || isGuest);
   if (isHeartbeat) {
-    log(`[HEARTBEAT] time=${timeStr} zone=${config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}`);
+    log(`[HEARTBEAT] time=${timeStr} zone=${state.config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}`);
   }
 
-  const openWindows = config.windows.filter(w => states[w]?.state === 'on');
+  const openWindows = state.config.windows.filter(w => state.states[w]?.state === 'on');
   const anyWindowOpen = openWindows.length > 0;
 
-  // Evaluate global shutdown conditions: empty house or open windows
+  // Turn off all running ACs if the house is empty or a window is open
   if (!isHome || anyWindowOpen) {
-    lastScheduleKeys = {};
-    roomState = {};
+    state.lastScheduleKeys = {};
+    state.roomState = {};
     const reason = !isHome
       ? `House is empty (zone=${zoneCount}, guest=${isGuest})`
-      : `Open window(s): ${openWindows.map(w => states[w].attributes.friendly_name || w).join(', ')}`;
+      : `Open window(s): ${openWindows.map(w => state.states[w].attributes.friendly_name || w).join(', ')}`;
 
     // Filter ACs to only send turn_off commands to units genuinely active (ignoring offline/unknown units)
-    const activeAcs = config.acs
+    const activeAcs = state.config.acs
       .map(ac => ac.entity_id)
       .filter(id => {
-        const state = states[id]?.state;
-        return state && !['off', 'unavailable', 'unknown'].includes(state);
+        const acState = state.states[id]?.state;
+        return acState && !['off', 'unavailable', 'unknown'].includes(acState);
       });
 
     if (activeAcs.length > 0) {
@@ -331,11 +380,13 @@ function evaluateLogic(ws) {
     } else if (isHeartbeat) {
       log(`[SKIP] ${reason} (all ACs already off)`);
     }
-    if (isHeartbeat) lastHeartbeatAt = now;
+    if (isHeartbeat) {
+      lastHeartbeatAt = now;
+    }
     return;
   }
 
-  // Evaluate target state and sort ACs into "needs update", "scheduled off", or "offline warning"
+  // Decide what each AC needs: turn off, temp update, fan update, or offline warning
   const acsToTurnOff = [];
   const tempUpdates = [];
   const fanUpdates = [];
@@ -343,81 +394,64 @@ function evaluateLogic(ws) {
   const offlineAcsToWarn = [];
   const offlineSensorsToWarn = [];
 
-  config.acs.forEach(ac => {
+  for (const ac of state.config.acs) {
     const target = getTargetBlock(ac.entity_id, timeStr);
     if (!target) {
-      if (isHeartbeat) log(`[SKIP] ${ac.entity_id}: no matching schedule block at ${timeStr}`);
-      return;
-    }
-
-    const s = states[ac.entity_id];
-
-    // Check if the AC is dead/offline (debounced by OFFLINE_DEBOUNCE_MINUTES before alerting)
-    if (!s || ['unavailable', 'unknown'].includes(s.state)) {
-      if (!offlineSince[ac.entity_id]) offlineSince[ac.entity_id] = now;
-      const offlineMs = now - offlineSince[ac.entity_id];
-      if (isHeartbeat) log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'}, ${Math.round(offlineMs / 60000)}m)`);
-      if (offlineMs >= OFFLINE_DEBOUNCE_MINUTES * 60000 && !offlineNotified.has(ac.entity_id)) {
-        offlineAcsToWarn.push(ac.entity_id);
-        offlineNotified.add(ac.entity_id);
+      if (isHeartbeat) {
+        log(`[SKIP] ${ac.entity_id}: no matching schedule block at ${timeStr}`);
       }
-      return;
+      continue;
     }
 
-    // AC is online: clear offline debounce and notification memory
-    delete offlineSince[ac.entity_id];
-    offlineNotified.delete(ac.entity_id);
+    const s = state.states[ac.entity_id];
 
-    // Handle per-AC scheduled off period
+    // Skip offline ACs and warn only after 5 continuous minutes offline
+    if (!s || ['unavailable', 'unknown'].includes(s.state)) {
+      if (!state.offlineSince[ac.entity_id]) {
+        state.offlineSince[ac.entity_id] = now;
+      }
+      const offlineMs = now - state.offlineSince[ac.entity_id];
+      if (isHeartbeat) {
+        log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'}, ${Math.round(offlineMs / 60000)}m)`);
+      }
+      if (offlineMs >= OFFLINE_DEBOUNCE_MINUTES * 60000 && !state.offlineNotified.has(ac.entity_id)) {
+        offlineAcsToWarn.push(ac.entity_id);
+        state.offlineNotified.add(ac.entity_id);
+      }
+      continue;
+    }
+
+    delete state.offlineSince[ac.entity_id];
+    state.offlineNotified.delete(ac.entity_id);
+
+    // Handle scheduled off block for this AC
     if (target.mode === 'off') {
-      delete lastScheduleKeys[ac.entity_id];
-      delete roomState[ac.entity_id];
+      delete state.lastScheduleKeys[ac.entity_id];
+      delete state.roomState[ac.entity_id];
       if (s.state !== 'off') {
         log(`[DECISION] ${ac.entity_id}: scheduled off (${target.time}), currently ${s.state} -> turn_off`);
         acsToTurnOff.push(ac.entity_id);
       } else if (isHeartbeat) {
         log(`[OK] ${ac.entity_id}: scheduled off (${target.time}), already off`);
       }
-      return;
+      continue;
     }
 
     // Check paired external room sensor health (unavailable or stale)
     const sensorError = ac.temp_sensor ? getSensorError(ac.temp_sensor) : null;
     if (sensorError) {
       log(`[WARN] ${ac.entity_id}: sensor error -> ${sensorError}`);
-      if (!offlineNotified.has(ac.temp_sensor)) {
+      if (!state.offlineNotified.has(ac.temp_sensor)) {
         offlineSensorsToWarn.push(sensorError);
-        offlineNotified.add(ac.temp_sensor);
+        state.offlineNotified.add(ac.temp_sensor);
       }
     } else if (ac.temp_sensor) {
-      offlineNotified.delete(ac.temp_sensor);
+      state.offlineNotified.delete(ac.temp_sensor);
     }
 
-    const effectiveTemp = getEffectiveTemp(ac, parseFloat(target.temp), target.mode, target.time, !sensorError);
-    const rs = roomState[ac.entity_id];
-
-    // Estimate average Watts from cumulative kWh delta
-    const energyId = ac.entity_id.replace(/^climate\./, 'sensor.').replace(/_climate$/, '') + '_total_energy_consumption';
-    const rawKwh = parseFloat(states[energyId]?.state);
-    let energyInfo = '';
-    if (!isNaN(rawKwh)) {
-      const prevE = energyState[ac.entity_id];
-      let avgW = prevE?.avgW ?? null;
-      if (prevE) {
-        const dtHours = (now - prevE.ts) / 3600000;
-        const dKwh = rawKwh - prevE.kwh;
-        if (dKwh > 0 && dtHours >= 1 / 60) {
-          avgW = Math.round((dKwh / dtHours) * 1000);
-          energyState[ac.entity_id] = { kwh: rawKwh, ts: now, avgW };
-        } else if (dKwh === 0 && dtHours >= 5 / 60) {
-          avgW = 0;
-        }
-      } else {
-        energyState[ac.entity_id] = { kwh: rawKwh, ts: now, avgW: null };
-      }
-      energyInfo = ` kwh=${rawKwh}${avgW !== null ? ` (~${avgW}W)` : ''}`;
-    }
-
+    const effectiveTemp = getEffectiveTemp(ac, Number.parseFloat(target.temp), target.mode, target.time, !sensorError);
+    const rs = state.roomState[ac.entity_id];
+    const energyInfo = getEnergyInfo(ac.entity_id, now);
     const actionInfo = s.attributes.hvac_action ? ` action=${s.attributes.hvac_action}` : '';
     const sensorInfo = (rs
       ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
@@ -425,30 +459,30 @@ function evaluateLogic(ws) {
 
     const scheduleKey = `${target.time}|${target.mode}|${target.temp}|${target.fan}`;
 
-    // SHORT-CIRCUIT: If the AC is off but should be on (or vice versa), flag it immediately.
+    // Turn AC on or switch mode immediately if it doesn't match the schedule
     if (s.state !== target.mode) {
       log(`[DECISION] ${ac.entity_id}: mode ${s.state} -> ${target.mode}, set=${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}), fan=${target.fan || 'unchanged'} (block ${target.time})`);
       tempUpdates.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
-      if (target.fan) fanUpdates.push({ entity_id: ac.entity_id, fan: target.fan });
-      lastScheduleKeys[ac.entity_id] = scheduleKey;
+      if (target.fan) {
+        fanUpdates.push({ entity_id: ac.entity_id, fan: target.fan });
+      }
+      state.lastScheduleKeys[ac.entity_id] = scheduleKey;
       notifyUpdates.push({ entity_id: ac.entity_id, target });
-      return;
+      continue;
     }
 
-    // Safe float comparison to prevent HA String vs Number false mismatches
-    const currentTemp = parseFloat(s.attributes.temperature);
-
-    // Check if the fan speed diverges from the schedule
+    // Compare current temp and fan speed against target
+    const currentTemp = Number.parseFloat(s.attributes.temperature);
     const fanMismatch = target.fan && s.attributes.fan_mode !== target.fan;
     const tempMismatch = currentTemp !== effectiveTemp;
-    const scheduleChanged = scheduleKey !== lastScheduleKeys[ac.entity_id];
-    lastScheduleKeys[ac.entity_id] = scheduleKey;
+    const scheduleChanged = scheduleKey !== state.lastScheduleKeys[ac.entity_id];
+    state.lastScheduleKeys[ac.entity_id] = scheduleKey;
 
     if (!tempMismatch && !fanMismatch) {
       if (isHeartbeat) {
         log(`[OK] ${ac.entity_id}: ${s.state} ${currentTemp}°C fan=${s.attributes.fan_mode} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
       }
-      return;
+      continue;
     }
 
     if (tempMismatch) {
@@ -462,39 +496,41 @@ function evaluateLogic(ws) {
     if ((tempMismatch || fanMismatch) && scheduleChanged) {
       notifyUpdates.push({ entity_id: ac.entity_id, target });
     }
-  });
+  }
 
-  if (isHeartbeat) lastHeartbeatAt = now;
+  if (isHeartbeat) {
+    lastHeartbeatAt = now;
+  }
 
-  // Execute per-AC scheduled turn_off commands
+  // Send scheduled turn_off commands
   if (acsToTurnOff.length > 0) {
     ensureSilent(ws, acsToTurnOff);
     callService(ws, 'climate', 'turn_off', acsToTurnOff);
-    const names = acsToTurnOff.map(id => states[id]?.attributes?.friendly_name || id).join(', ');
+    const names = acsToTurnOff.map(id => state.states[id]?.attributes?.friendly_name || id).join(', ');
     callService(ws, 'notify', 'notify', null, {
       title: `🛑 Turning OFF ${names} (${timeStr})`,
       message: 'Reason: Scheduled off period'
     });
   }
 
-  // Execute standard AC adjustments
+  // Send temperature and fan updates (stagger fan by 3s if temp was also sent)
   const allUpdateIds = [...new Set([...tempUpdates.map(a => a.entity_id), ...fanUpdates.map(a => a.entity_id)])];
   if (allUpdateIds.length > 0) {
     ensureSilent(ws, allUpdateIds);
 
     // Command 1: Temperature & Mode (Executes Immediately per AC for dynamic setpoint)
-    tempUpdates.forEach(({ entity_id, temp, mode }) => {
+    for (const { entity_id, temp, mode } of tempUpdates) {
       callService(ws, 'climate', 'set_temperature', [entity_id], {
         temperature: temp,
         hvac_mode: mode
       });
-    });
+    }
 
     // Command 2: Fan Speed (Staggered 3s only when temp was also sent to the same AC)
     const tempUpdateSet = new Set(tempUpdates.map(a => a.entity_id));
-    fanUpdates.forEach(({ entity_id, fan }) => {
+    for (const { entity_id, fan } of fanUpdates) {
       const sendFan = () => {
-        const s = states[entity_id];
+        const s = state.states[entity_id];
         if (s && s.state !== 'off' && s.attributes?.fan_mode !== fan) {
           callService(ws, 'climate', 'set_fan_mode', [entity_id], { fan_mode: fan });
         }
@@ -504,12 +540,12 @@ function evaluateLogic(ws) {
       } else {
         sendFan();
       }
-    });
+    }
 
     // Notify on any schedule or mode transition (skipping silent dynamic temp tweaks)
     if (notifyUpdates.length > 0) {
       const summary = notifyUpdates
-        .map(({ entity_id, target }) => `${states[entity_id]?.attributes?.friendly_name || entity_id}: ${target.mode.toUpperCase()} ${target.temp}°C`)
+        .map(({ entity_id, target }) => `${state.states[entity_id]?.attributes?.friendly_name || entity_id}: ${target.mode.toUpperCase()} ${target.temp}°C`)
         .join(', ');
       callService(ws, 'notify', 'notify', null, {
         title: `🌡️ AC Schedule Enforced (${timeStr})`,
@@ -518,9 +554,9 @@ function evaluateLogic(ws) {
     }
   }
 
-  // Execute Offline Warnings
+  // Send offline AC warnings
   if (offlineAcsToWarn.length > 0) {
-    const deadNames = offlineAcsToWarn.map(ac => states[ac]?.attributes?.friendly_name || ac).join(', ');
+    const deadNames = offlineAcsToWarn.map(ac => state.states[ac]?.attributes?.friendly_name || ac).join(', ');
 
     callService(ws, 'notify', 'notify', null, {
       title: `⚠️ AC Offline Warning (${timeStr})`,
@@ -528,7 +564,7 @@ function evaluateLogic(ws) {
     });
   }
 
-  // Execute Room Temp Sensor Warnings
+  // Send offline room sensor warnings
   if (offlineSensorsToWarn.length > 0) {
     callService(ws, 'notify', 'notify', null, {
       title: `⚠️ Room Temp Sensor Offline (${timeStr})`,
@@ -537,19 +573,23 @@ function evaluateLogic(ws) {
   }
 }
 
-// --- Periodic Timer Management ---
-
+// Run evaluateLogic every 60 seconds and clean up old logs
 function resetPeriodicTimer() {
-  if (!token) return;
-  if (periodicTimer) clearInterval(periodicTimer);
+  if (!token) {
+    return;
+  }
+  if (periodicTimer) {
+    clearInterval(periodicTimer);
+  }
   periodicTimer = setInterval(() => {
     pruneOldLogs();
-    if (ws && ws.readyState === WebSocket.OPEN) evaluateLogic(ws);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      evaluateLogic(ws);
+    }
   }, 60000);
 }
 
-// --- Resilient WebSocket Connection ---
-
+// Connect to Home Assistant WebSocket, subscribe to state changes, and auto-reconnect
 function connectWebSocket() {
   if (wsRetryCount === 0) {
     log('[WS] Attempting connection to Home Assistant...');
@@ -564,7 +604,9 @@ function connectWebSocket() {
       log('[WS] Connected! Sending authentication token...');
     }
     ws.send(JSON.stringify({ type: 'auth', access_token: token }));
-    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+    }
   });
 
   ws.on('message', (data) => {
@@ -586,12 +628,14 @@ function connectWebSocket() {
     }
 
     if (msg.type === 'result') {
-      if (msg.id === getConfigId && msg.result && msg.result.time_zone) {
+      if (msg.id === getConfigId && msg.result?.time_zone) {
         haTimeZone = msg.result.time_zone;
         log(`[WS] Home Assistant timezone: ${haTimeZone}`);
       }
       if (msg.id === getStatesId && Array.isArray(msg.result)) {
-        msg.result.forEach(e => { states[e.entity_id] = e; });
+        for (const e of msg.result) {
+          state.states[e.entity_id] = e;
+        }
         log(`[WS] Loaded initial states for ${msg.result.length} entities.`);
         evaluateLogic(ws);
         resetPeriodicTimer();
@@ -599,22 +643,14 @@ function connectWebSocket() {
     }
 
     if (msg.type === 'event' && msg.event.event_type === 'state_changed') {
-      const entityId = msg.event.data.entity_id;
-      const oldState = msg.event.data.old_state;
-      const newState = msg.event.data.new_state;
-      states[entityId] = newState;
+      const { entity_id: entityId, old_state: oldState, new_state: newState } = msg.event.data;
+      state.states[entityId] = newState;
 
-      const relevant = [
-        config.master,
-        config.guest,
-        config.zone,
-        ...config.acs.map(ac => ac.entity_id),
-        ...config.acs.map(ac => ac.temp_sensor).filter(Boolean),
-        ...config.windows
-      ];
-      if (relevant.includes(entityId)) {
+      if (relevantEntities.has(entityId)) {
         const diff = describeStateChange(entityId, oldState, newState);
-        if (!diff) return;
+        if (!diff) {
+          return;
+        }
         log(`[EVENT] ${entityId}: ${diff}`);
         clearTimeout(evaluateTimeout);
         evaluateTimeout = setTimeout(() => {
@@ -642,20 +678,22 @@ function connectWebSocket() {
   });
 }
 
-// --- API Routes ---
+// HTTP API: list all HA entities
+app.get('/api/entities', (req, res) => res.json(Object.values(state.states)));
 
-app.get('/api/entities', (req, res) => res.json(Object.values(states)));
+// HTTP API: get current config
+app.get('/api/config', (req, res) => res.json(state.config));
 
-app.get('/api/config', (req, res) => res.json(config));
-
+// HTTP API: save new config, reset runtime state, and re-evaluate immediately
 app.post('/api/config', (req, res) => {
-  config = req.body;
-  config.acs = config.acs.filter(ac => ac.entity_id);
-  roomState = {};
-  lastScheduleKeys = {};
+  state.config = req.body;
+  state.config.acs = state.config.acs.filter(ac => ac.entity_id);
+  state.roomState = {};
+  state.lastScheduleKeys = {};
   lastHeartbeatAt = 0;
-  fs.writeFileSync(DATA_FILE, JSON.stringify(config, null, 2));
-  log(`[API] Config saved (${config.acs.length} ACs, ${config.schedule.length} schedule blocks):`, JSON.stringify(config, null, 2));
+  rebuildRelevantEntities();
+  fs.writeFileSync(DATA_FILE, JSON.stringify(state.config, null, 2));
+  log(`[API] Config saved (${state.config.acs.length} ACs, ${state.config.schedule.length} schedule blocks):`, JSON.stringify(state.config, null, 2));
   if (ws && ws.readyState === WebSocket.OPEN) {
     evaluateLogic(ws);
     resetPeriodicTimer();
@@ -663,13 +701,17 @@ app.post('/api/config', (req, res) => {
   res.json({ success: true });
 });
 
+// HTTP API: toggle an input_boolean entity (e.g. master or guest switch)
 app.post('/api/toggleEntity', (req, res) => {
   const { entity_id } = req.body;
-  if (!entity_id) return res.status(400).json({ error: 'entity_id is required' });
+  if (!entity_id) {
+    return res.status(400).json({ error: 'entity_id is required' });
+  }
   callService(ws, 'input_boolean', 'toggle', [entity_id]);
   res.json({ success: true });
 });
 
+// HTTP API: HTML page listing the last 7 daily log files
 app.get('/api/logs', (req, res) => {
   const files = fs.existsSync(LOG_DIR)
     ? fs.readdirSync(LOG_DIR).filter(f => /^\d{4}-\d{2}-\d{2}\.log$/.test(f)).sort().reverse().slice(0, 7)
@@ -681,50 +723,36 @@ app.get('/api/logs', (req, res) => {
   res.type('html').send(`<html><body><h2>AC Logs (Last 7 Days)</h2><ul>${items || '<li>No logs yet</li>'}</ul></body></html>`);
 });
 
+// HTTP API: download a specific daily log file
 app.get('/api/logs/download', (req, res) => {
-  const file = req.query.file;
-  if (!file || !/^\d{4}-\d{2}-\d{2}\.log$/.test(file)) return res.status(400).send('Bad file');
+  const { file } = req.query;
+  if (!file || !/^\d{4}-\d{2}-\d{2}\.log$/.test(file)) {
+    return res.status(400).send('Bad file');
+  }
   const fullPath = path.join(LOG_DIR, file);
-  if (!fs.existsSync(fullPath)) return res.status(404).send('Not found');
+  if (!fs.existsSync(fullPath)) {
+    return res.status(404).send('Not found');
+  }
   res.download(fullPath, file);
 });
 
+// Start server only when run directly (skipped when imported by tests)
 const port = process.env.SUPERVISOR_INGRESS_PORT || 8099;
 
-if (require.main === module) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   if (token) {
+    pruneOldLogs();
     connectWebSocket();
     resetPeriodicTimer();
   } else {
     log('[DEV] No SUPERVISOR_TOKEN found — loading mock.json');
-    const mock = require('./mock.json');
-    mock.entities.forEach(e => { states[e.entity_id] = e; });
-    config = mock.config;
+    const mock = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'mock.json'), 'utf8'));
+    for (const e of mock.entities) {
+      state.states[e.entity_id] = e;
+    }
+    state.config = mock.config;
+    rebuildRelevantEntities();
   }
 
   app.listen(port, () => log(`[HTTP] Express Server listening on port ${port}`));
 }
-
-module.exports = {
-  describeStateChange,
-  getEffectiveTemp,
-  getTargetBlock,
-  getSensorError,
-  evaluateLogic,
-  _state: {
-    get config() { return config; },
-    set config(v) { config = v; },
-    get states() { return states; },
-    set states(v) { states = v; },
-    get roomState() { return roomState; },
-    set roomState(v) { roomState = v; },
-    get energyState() { return energyState; },
-    set energyState(v) { energyState = v; },
-    get lastScheduleKeys() { return lastScheduleKeys; },
-    set lastScheduleKeys(v) { lastScheduleKeys = v; },
-    get offlineSince() { return offlineSince; },
-    set offlineSince(v) { offlineSince = v; },
-    get offlineNotified() { return offlineNotified; },
-    set offlineNotified(v) { offlineNotified = v; }
-  }
-};
