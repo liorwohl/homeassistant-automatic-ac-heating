@@ -11,12 +11,16 @@ app.use(express.static(import.meta.dirname));
 // File paths, timing limits, and heating thresholds
 const DATA_FILE = '/data/config.json';
 const LOG_DIR = '/data/logs';
+const MINUTE_MS = 60000;
+const HOUR_MS = 3600000;
+const MIN_AC_TEMP = 17;
+const MAX_AC_TEMP = 30;
 const MAX_SENSOR_AGE_HOURS = 2;
 const RATE_LIMIT_MINUTES = 5;
 const HEARTBEAT_MINUTES = 15;
 const OFFLINE_DEBOUNCE_MINUTES = 5;
 const FAST_WARMUP_DELTA = 0.8;
-const FAST_WARMUP_TEMP = 30;
+const FAST_WARMUP_TEMP = MAX_AC_TEMP;
 const COAST_DELTA = 0.3;
 const token = process.env.SUPERVISOR_TOKEN;
 
@@ -66,7 +70,7 @@ function pruneOldLogs() {
   if (!fs.existsSync(LOG_DIR)) {
     return;
   }
-  const cutoff = Date.now() - 7 * 86400000;
+  const cutoff = Date.now() - 7 * 24 * HOUR_MS;
   for (const f of fs.readdirSync(LOG_DIR)) {
     const t = Date.parse(`${f.replace(/\.log$/, '')}T00:00:00Z`);
     if (!Number.isNaN(t) && t < cutoff) {
@@ -186,7 +190,7 @@ function getEnergyInfo(acEntityId, now) {
   const prevE = state.energyState[acEntityId];
   let avgW = prevE?.avgW ?? null;
   if (prevE) {
-    const dtHours = (now - prevE.ts) / 3600000;
+    const dtHours = (now - prevE.ts) / HOUR_MS;
     const dKwh = rawKwh - prevE.kwh;
     if (dKwh > 0 && dtHours >= 1 / 60) {
       avgW = Math.round((dKwh / dtHours) * 1000);
@@ -204,7 +208,7 @@ function getEnergyInfo(acEntityId, now) {
 export function getSensorError(sensorId) {
   const sensor = state.states[sensorId];
   const lastTimestamp = sensor?.last_reported || sensor?.last_updated;
-  const ageInHours = lastTimestamp ? (Date.now() - Date.parse(lastTimestamp)) / 3600000 : Infinity;
+  const ageInHours = lastTimestamp ? (Date.now() - Date.parse(lastTimestamp)) / HOUR_MS : Infinity;
 
   if (sensor && !Number.isNaN(Number.parseFloat(sensor.state)) && ageInHours <= MAX_SENSOR_AGE_HOURS) {
     return null;
@@ -221,7 +225,7 @@ export function getSensorError(sensorId) {
 
 // Calculate the AC setpoint from the room sensor (fast-warmup, coast, cruise, or defrost hold)
 export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true) {
-  const clampedTarget = Math.min(30, Math.max(17, targetTemp));
+  const clampedTarget = Math.min(MAX_AC_TEMP, Math.max(MIN_AC_TEMP, targetTemp));
   if (!acConfig.temp_sensor || !useSensor) {
     return clampedTarget;
   }
@@ -229,7 +233,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const attributes = state.states[acConfig.entity_id]?.attributes;
   const rawRoom = Number.parseFloat(state.states[acConfig.temp_sensor]?.state);
   const rawInternal = Number.parseFloat(attributes?.current_temperature);
-  if (Number.isNaN(rawRoom) || Number.isNaN(rawInternal)) {
+  if (Number.isNaN(rawRoom) || Number.isNaN(rawInternal) || rawInternal < 5 || rawInternal > 40) {
     log(`[FALLBACK] ${acConfig.entity_id}: invalid temp reading (room=${rawRoom}, internal=${rawInternal}), using ${clampedTarget}°C`);
     return clampedTarget;
   }
@@ -245,7 +249,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   }
 
   // Smooth room and internal AC temps over a 20-minute window
-  const dtMin = sameBlock ? Math.max(0, (now - prev.lastTick) / 60000) : 0;
+  const dtMin = sameBlock ? Math.max(0, (now - prev.lastTick) / MINUTE_MS) : 0;
   const alpha = sameBlock ? Math.min(1, dtMin / 20) : 1;
   const room = sameBlock ? prev.room + alpha * (rawRoom - prev.room) : rawRoom;
   const internal = sameBlock ? prev.internal + alpha * (rawInternal - prev.internal) : rawInternal;
@@ -267,18 +271,18 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     modeTag = 'fast-warmup';
   } else if (targetMode === 'heat' && rawRoom >= targetTemp + COAST_DELTA) {
     // Drop to 17°C floor once room is at least 0.3°C above target
-    nextSetpoint = 17;
+    nextSetpoint = MIN_AC_TEMP;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'coast';
   } else {
     // Cruise band: adjust relative to smoothed AC temp, max 0.5°C per 5 minutes
-    const desired = Math.min(30, Math.max(17, internal + heatOffset + error * tempMultiplier));
+    const desired = Math.min(MAX_AC_TEMP, Math.max(MIN_AC_TEMP, internal + heatOffset + error * tempMultiplier));
 
     if (!sameBlock || prev.modeTag === 'fast-warmup') {
       nextSetpoint = Number((Math.round(desired / step) * step).toFixed(1));
       lastChange = now;
     } else {
-      const minSinceChange = Math.max(0, (now - prev.lastChange) / 60000);
+      const minSinceChange = Math.max(0, (now - prev.lastChange) / MINUTE_MS);
       if (minSinceChange < RATE_LIMIT_MINUTES) {
         nextSetpoint = prev.setpoint;
         lastChange = prev.lastChange;
@@ -334,7 +338,7 @@ export function evaluateLogic(ws) {
   });
 
   const now = Date.now();
-  const isHeartbeat = (now - lastHeartbeatAt) >= HEARTBEAT_MINUTES * 60000;
+  const isHeartbeat = (now - lastHeartbeatAt) >= HEARTBEAT_MINUTES * MINUTE_MS;
 
   // Check if anyone is home (assume home if zone sensor is unavailable)
   const isGuest = Boolean(state.config.guest && state.states[state.config.guest]?.state === 'on');
@@ -412,9 +416,9 @@ export function evaluateLogic(ws) {
       }
       const offlineMs = now - state.offlineSince[ac.entity_id];
       if (isHeartbeat) {
-        log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'}, ${Math.round(offlineMs / 60000)}m)`);
+        log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'}, ${Math.round(offlineMs / MINUTE_MS)}m)`);
       }
-      if (offlineMs >= OFFLINE_DEBOUNCE_MINUTES * 60000 && !state.offlineNotified.has(ac.entity_id)) {
+      if (offlineMs >= OFFLINE_DEBOUNCE_MINUTES * MINUTE_MS && !state.offlineNotified.has(ac.entity_id)) {
         offlineAcsToWarn.push(ac.entity_id);
         state.offlineNotified.add(ac.entity_id);
       }
@@ -586,7 +590,7 @@ function resetPeriodicTimer() {
     if (ws && ws.readyState === WebSocket.OPEN) {
       evaluateLogic(ws);
     }
-  }, 60000);
+  }, MINUTE_MS);
 }
 
 // Connect to Home Assistant WebSocket, subscribe to state changes, and auto-reconnect
@@ -633,6 +637,7 @@ function connectWebSocket() {
         log(`[WS] Home Assistant timezone: ${haTimeZone}`);
       }
       if (msg.id === getStatesId && Array.isArray(msg.result)) {
+        state.states = {};
         for (const e of msg.result) {
           state.states[e.entity_id] = e;
         }
@@ -644,7 +649,11 @@ function connectWebSocket() {
 
     if (msg.type === 'event' && msg.event.event_type === 'state_changed') {
       const { entity_id: entityId, old_state: oldState, new_state: newState } = msg.event.data;
-      state.states[entityId] = newState;
+      if (newState) {
+        state.states[entityId] = newState;
+      } else {
+        delete state.states[entityId];
+      }
 
       if (relevantEntities.has(entityId)) {
         const diff = describeStateChange(entityId, oldState, newState);
@@ -679,7 +688,7 @@ function connectWebSocket() {
 }
 
 // HTTP API: list all HA entities
-app.get('/api/entities', (req, res) => res.json(Object.values(state.states)));
+app.get('/api/entities', (req, res) => res.json(Object.values(state.states).filter(Boolean)));
 
 // HTTP API: get current config
 app.get('/api/config', (req, res) => res.json(state.config));

@@ -155,6 +155,13 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 15, 'heat', '05:00'), 17);
     assert.equal(getEffectiveTemp(ac, 33, 'heat', '05:00'), 30);
   });
+
+  it('falls back to clamped targetTemp when internal AC sensor reports an out-of-range glitch (e.g. 59°C)', () => {
+    state.states[AC_ID].attributes.current_temperature = 59;
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
+    assert.equal(getEffectiveTemp(ac, 17, 'heat', '09:30'), 17);
+    assert.equal(state.roomState[AC_ID], undefined);
+  });
 });
 
 describe('getTargetBlock', () => {
