@@ -227,15 +227,23 @@ class ConfigPage extends LitElement {
 
   constructor() {
     super();
-    this.config = { acs: [], windows: [], master: '', guest: '', zone: '', schedule: [] };
+    this.config = { acs: [], windows: [], master: '', guest: '', zone: '', outdoor_temp: '', schedule: [] };
     this.entities = [];
   }
 
   async connectedCallback() {
     super.connectedCallback();
-    const [entitiesResponse, configResponse] = await Promise.all([ fetch('api/entities'), fetch('api/config') ]);
+    const entitiesResponse = await fetch('api/entities');
     this.entities = await entitiesResponse.json();
     await this.loadConfig();
+  }
+
+  getAcDefaults(entityId) {
+    const entity = this.entities.find(e => e.entity_id === entityId);
+    return {
+      min_temp: entity?.attributes?.min_temp ?? 17,
+      max_temp: entity?.attributes?.max_temp ?? 30
+    };
   }
 
   async loadConfig() {
@@ -276,7 +284,11 @@ class ConfigPage extends LitElement {
   }
 
   updateAc(index, field, value) {
-    this.config.acs[index][field] = value;
+    const ac = this.config.acs[index];
+    ac[field] = value;
+    if (field === 'entity_id') {
+      Object.assign(ac, this.getAcDefaults(value));
+    }
     this.requestUpdate();
   }
 
@@ -365,6 +377,7 @@ class ConfigPage extends LitElement {
   render() {
     const climates = this.entities.filter(e => e.entity_id.startsWith('climate.'));
     const tempSensors = this.entities.filter(e => e.entity_id.startsWith('sensor.') && e.attributes?.device_class === 'temperature');
+    const outdoorEntities = this.entities.filter(e => e.entity_id.startsWith('weather.') || (e.entity_id.startsWith('sensor.') && e.attributes?.device_class === 'temperature'));
     const selectedAcs = this.config.acs.filter(ac => ac.entity_id);
     const timelineRows = this.getTimelineRows(selectedAcs, climates);
     const isMobile = window.matchMedia('(pointer: coarse)').matches;
@@ -441,68 +454,88 @@ class ConfigPage extends LitElement {
 
         <div class="form-group">
           <h3>Climate Entities (ACs)</h3>
-          <p class="hint">Optional: pair each AC with an external room temperature sensor. Built-in AC sensors read the unit's own airflow near the ceiling instead of the real room temperature. So when pairing with sensor, the app server will calculate the difference and dynamically shifts the AC's setpoint to hold your actual room target temperature by the external sensor.<br /><b>Heat Offset (°C):</b> shifts the setpoint in heat mode (e.g. -2 helps the AC slow down once target is reached). <b>Temperature Multiplier:</b> multiplies the room vs. target difference so the AC reacts faster (e.g. 3). Leave empty to not use.</p>
+          <p class="hint">Optional: pair each AC with an external room temperature sensor. Built-in AC sensors read the unit's own airflow near the ceiling instead of the real room temperature. So when pairing with sensor, the app server will calculate the difference and dynamically shifts the AC's setpoint to hold your actual room target temperature by the external sensor.<br /><b>Min/Max Temp (°C):</b> setpoint limits for the AC (pre-filled from the AC entity). <b>Heat Offset (°C):</b> shifts the setpoint in heat mode (e.g. -2 helps the AC slow down once target is reached). <b>Temperature Multiplier:</b> multiplies the room vs. target difference so the AC reacts faster (e.g. 3).</p>
           <div class="box-grid">
-            ${this.config.acs.map((ac, i) => {
-              return html`
-                <div class="item-box">
-                  <div class="field">
-                    <label for="acEntity-${i}" class="field-label">AC Entity</label>
-                    <select id="acEntity-${i}" .value="${ac.entity_id || ''}" @change="${e => this.updateAc(i, 'entity_id', e.target.value)}">
-                      <option value="">-- Select AC --</option>
-                      ${climates.map(e => html`
-                        <option value="${e.entity_id}" ?selected="${e.entity_id === ac.entity_id}">
-                          ${e.attributes.friendly_name || e.entity_id}
-                        </option>
-                      `)}
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label for="acSensor-${i}" class="field-label">Room Temperature Sensor</label>
-                    <select id="acSensor-${i}" .value="${ac.temp_sensor || ''}" @change="${e => this.updateAc(i, 'temp_sensor', e.target.value)}">
-                      <option value="">-- No External Sensor --</option>
-                      ${tempSensors.map(e => html`
-                        <option value="${e.entity_id}" ?selected="${e.entity_id === ac.temp_sensor}">
-                          ${e.attributes.friendly_name || e.entity_id}
-                        </option>
-                      `)}
-                    </select>
-                  </div>
-                  ${ac.temp_sensor ? html`
-                    <div class="field">
-                      <label for="acOffset-${i}" class="field-label">Heat Offset (°C)</label>
-                      <input
-                        id="acOffset-${i}"
-                        type="number"
-                        step="0.5"
-                        placeholder="e.g. -2"
-                        .value="${ac.heat_offset ?? ''}"
-                        @change="${e => this.updateAc(i, 'heat_offset', e.target.value)}"
-                      >
-                    </div>
-                    <div class="field">
-                      <label for="acMult-${i}" class="field-label">Temperature Multiplier</label>
-                      <input
-                        id="acMult-${i}"
-                        type="number"
-                        step="0.5"
-                        min="1"
-                        placeholder="e.g. 3"
-                        .value="${ac.temp_multiplier ?? ''}"
-                        @change="${e => this.updateAc(i, 'temp_multiplier', e.target.value)}"
-                      >
-                    </div>
-                  ` : ''}
-                  <div class="form-actions">
-                    <button
-                      type="button"
-                      class="delete-button"
-                      @click="${() => this.removeAc(i)}"
-                    ><i class="icon">🗑️</i> Delete</button>
-                  </div>
+            ${this.config.acs.map((ac, i) => html`
+              <div class="item-box">
+                <div class="field">
+                  <label for="acEntity-${i}" class="field-label">AC Entity</label>
+                  <select id="acEntity-${i}" .value="${ac.entity_id || ''}" @change="${e => this.updateAc(i, 'entity_id', e.target.value)}">
+                    <option value="">-- Select AC --</option>
+                    ${climates.map(e => html`
+                      <option value="${e.entity_id}" ?selected="${e.entity_id === ac.entity_id}">
+                        ${e.attributes.friendly_name || e.entity_id}
+                      </option>
+                    `)}
+                  </select>
                 </div>
-              `;
-            })}
+                <div class="field">
+                  <label for="acSensor-${i}" class="field-label">Room Temperature Sensor</label>
+                  <select id="acSensor-${i}" .value="${ac.temp_sensor || ''}" @change="${e => this.updateAc(i, 'temp_sensor', e.target.value)}">
+                    <option value="">-- No External Sensor --</option>
+                    ${tempSensors.map(e => html`
+                      <option value="${e.entity_id}" ?selected="${e.entity_id === ac.temp_sensor}">
+                        ${e.attributes.friendly_name || e.entity_id}
+                      </option>
+                    `)}
+                  </select>
+                </div>
+                ${ac.temp_sensor ? html`
+                  <div class="field">
+                    <label for="acMinTemp-${i}" class="field-label">Min Temp (°C)</label>
+                    <input
+                      id="acMinTemp-${i}"
+                      type="number"
+                      step="1"
+                      required
+                      .value="${ac.min_temp ?? ''}"
+                      @change="${e => this.updateAc(i, 'min_temp', e.target.value)}"
+                    >
+                  </div>
+                  <div class="field">
+                    <label for="acMaxTemp-${i}" class="field-label">Max Temp (°C)</label>
+                    <input
+                      id="acMaxTemp-${i}"
+                      type="number"
+                      step="1"
+                      required
+                      .value="${ac.max_temp ?? ''}"
+                      @change="${e => this.updateAc(i, 'max_temp', e.target.value)}"
+                    >
+                  </div>
+                  <div class="field">
+                    <label for="acOffset-${i}" class="field-label">Heat Offset (°C)</label>
+                    <input
+                      id="acOffset-${i}"
+                      type="number"
+                      step="0.5"
+                      placeholder="e.g. -2"
+                      .value="${ac.heat_offset ?? ''}"
+                      @change="${e => this.updateAc(i, 'heat_offset', e.target.value)}"
+                    >
+                  </div>
+                  <div class="field">
+                    <label for="acMult-${i}" class="field-label">Temperature Multiplier</label>
+                    <input
+                      id="acMult-${i}"
+                      type="number"
+                      step="0.5"
+                      min="1"
+                      placeholder="e.g. 3"
+                      .value="${ac.temp_multiplier ?? ''}"
+                      @change="${e => this.updateAc(i, 'temp_multiplier', e.target.value)}"
+                    >
+                  </div>
+                ` : ''}
+                <div class="form-actions">
+                  <button
+                    type="button"
+                    class="delete-button"
+                    @click="${() => this.removeAc(i)}"
+                  ><i class="icon">🗑️</i> Delete</button>
+                </div>
+              </div>
+            `)}
           </div>
           <div class="form-actions">
             <button type="button" @click="${this.addAc}"><i class="icon">➕</i> Add AC</button>
@@ -515,6 +548,19 @@ class ConfigPage extends LitElement {
           <select id="windows" multiple @change="${e => this.handleMultiSelect(e, 'windows')}">
             ${this.entities.filter(e => e.entity_id.startsWith('binary_sensor')).map(e => html`
               <option value="${e.entity_id}" ?selected="${this.config.windows.includes(e.entity_id)}">
+                ${e.attributes.friendly_name || e.entity_id}
+              </option>
+            `)}
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label for="outdoorTemp">Outdoor Temperature (for logs)</label>
+          <p class="hint">Optional: select a weather entity or outdoor temperature sensor to log alongside heartbeats for efficiency analysis.</p>
+          <select id="outdoorTemp" .value="${this.config.outdoor_temp || ''}" @change="${e => this.handleSelect(e, 'outdoor_temp')}">
+            <option value="">-- None --</option>
+            ${outdoorEntities.map(e => html`
+              <option value="${e.entity_id}" ?selected="${e.entity_id === this.config.outdoor_temp}">
                 ${e.attributes.friendly_name || e.entity_id}
               </option>
             `)}

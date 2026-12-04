@@ -1,6 +1,6 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { describeStateChange, getEffectiveTemp, getTargetBlock, getSensorError, evaluateLogic, state } from './server.js';
+import { describeStateChange, getEffectiveTemp, getTargetBlock, getSensorError, getEnergyInfo, evaluateLogic, state } from './server.js';
 
 const AC_ID = 'climate.152832117696006_climate';
 const AC2_ID = 'climate.153931629323181_climate';
@@ -8,6 +8,10 @@ const SENSOR_ID = 'sensor.temp_humid_livingroom_temprature';
 const WINDOW_ID = 'binary_sensor.window_open_sensor_garage';
 
 function resetState() {
+  for (const timer of Object.values(state.pendingFanTimers)) {
+    clearTimeout(timer);
+  }
+  state.pendingFanTimers = {};
   state.roomState = {};
   state.energyState = {};
   state.lastScheduleKeys = {};
@@ -19,6 +23,7 @@ function resetState() {
     master: 'input_boolean.master',
     guest: '',
     zone: 'zone.home',
+    outdoor_temp: '',
     schedule: [{ time: '05:00', ac: 'all', temp: 17, mode: 'heat', fan: 'auto' }]
   };
   state.states = {
@@ -77,6 +82,15 @@ describe('getEffectiveTemp', () => {
     state.states[SENSOR_ID].state = '16.0';
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 30);
+  });
+
+  it('respects custom min_temp and max_temp from AC config', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3, min_temp: 16, max_temp: 28 };
+    state.states[SENSOR_ID].state = '16.0';
+    assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 28);
+
+    state.states[SENSOR_ID].state = '17.5';
+    assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 16);
   });
 
   it('hands back to proportional cruise cleanly once room warms within 0.8°C of target', () => {
@@ -161,6 +175,23 @@ describe('getEffectiveTemp', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 };
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '09:30'), 17);
     assert.equal(state.roomState[AC_ID], undefined);
+  });
+});
+
+describe('getEnergyInfo', () => {
+  beforeEach(resetState);
+
+  it('uses direct power sensor when it reports > 0W', () => {
+    state.states['sensor.152832117696006_real_time_power'] = { state: '640.4' };
+    assert.equal(getEnergyInfo(AC_ID, Date.now()), ' kwh=123.45 (640W)');
+  });
+
+  it('ignores stuck-at-0 direct power sensor and falls back to kWh delta', () => {
+    state.states['sensor.152832117696006_real_time_power'] = { state: '0' };
+    const t0 = Date.now();
+    getEnergyInfo(AC_ID, t0);
+    state.states['sensor.152832117696006_total_energy_consumption'].state = '123.65';
+    assert.equal(getEnergyInfo(AC_ID, t0 + 15 * 60000), ' kwh=123.65 (~800W)');
   });
 });
 
@@ -315,17 +346,41 @@ describe('evaluateLogic', () => {
     assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('AC Offline')).length, 1);
   });
 
-  it('sends set_fan_mode immediately when only fan changed (no temp update)', () => {
-    state.states[AC_ID].attributes.temperature = 19;
+  it('sends set_fan_mode immediately when only fan changed and cancels pending fan timer', () => {
+    state.states[AC_ID].attributes.temperature = 17;
     state.states[AC_ID].attributes.fan_mode = 'medium';
     state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'heat', fan: 'high' }];
 
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
+    // First call: both temp (17->19) and fan (medium->high) change -> fan is staggered
     evaluateLogic(fakeWs);
+    assert.ok(state.pendingFanTimers[AC_ID], 'expected staggered fan timer');
+    assert.equal(sent.filter(m => m.service === 'set_fan_mode').length, 0);
+
+    // Temp updates in HA before 3s timer fires -> second call sends fan immediately and clears timer
+    state.states[AC_ID].attributes.temperature = 19;
+    evaluateLogic(fakeWs);
+    assert.equal(state.pendingFanTimers[AC_ID], undefined);
     const fanCalls = sent.filter(m => m.domain === 'climate' && m.service === 'set_fan_mode');
     assert.equal(fanCalls.length, 1);
     assert.equal(fanCalls[0].service_data.fan_mode, 'high');
+  });
+
+  it('sends screen_display LED command only once on schedule change, not on subsequent ticks', () => {
+    state.states['switch.152832117696006_screen_display'] = { state: 'on' };
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'heat', fan: 'auto', led: false }];
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    // First tick: schedule changed + temp mismatch -> LED turn_off sent once
+    evaluateLogic(fakeWs);
+    assert.equal(sent.filter(m => m.domain === 'switch' && m.service === 'turn_off').length, 1);
+
+    // Second tick: AC ignored LED (still 'on') and temp mismatches again -> LED is NOT retried
+    evaluateLogic(fakeWs);
+    assert.equal(sent.filter(m => m.domain === 'switch' && m.service === 'turn_off').length, 1);
   });
 });

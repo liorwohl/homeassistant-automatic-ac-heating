@@ -13,24 +13,22 @@ const DATA_FILE = '/data/config.json';
 const LOG_DIR = '/data/logs';
 const MINUTE_MS = 60000;
 const HOUR_MS = 3600000;
-const MIN_AC_TEMP = 17;
-const MAX_AC_TEMP = 30;
 const MAX_SENSOR_AGE_HOURS = 2;
 const RATE_LIMIT_MINUTES = 5;
 const HEARTBEAT_MINUTES = 15;
 const OFFLINE_DEBOUNCE_MINUTES = 5;
 const FAST_WARMUP_DELTA = 0.8;
-const FAST_WARMUP_TEMP = MAX_AC_TEMP;
 const COAST_DELTA = 0.3;
 const token = process.env.SUPERVISOR_TOKEN;
 
 // Shared state used by the automation and unit tests
 export const state = {
-  config: { acs: [], windows: [], master: '', guest: '', zone: 'zone.home', schedule: [] },
+  config: { acs: [], windows: [], master: '', guest: '', zone: 'zone.home', outdoor_temp: '', schedule: [] },
   states: {},
   roomState: {},
   energyState: {},
   lastScheduleKeys: {},
+  pendingFanTimers: {},
   offlineSince: {},
   offlineNotified: new Set() // Memory tracker to prevent offline notification spam every 60 seconds
 };
@@ -63,6 +61,16 @@ function rebuildRelevantEntities() {
 // Current date string (YYYY-MM-DD) in Home Assistant's timezone
 function getTodayStr() {
   return new Date().toLocaleDateString('en-CA', { timeZone: haTimeZone });
+}
+
+// Current 24-hour time string (HH:MM) in Home Assistant's timezone
+function getLocalTimeStr() {
+  return new Date().toLocaleTimeString('en-GB', {
+    timeZone: haTimeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  });
 }
 
 // Delete log files older than 7 days
@@ -179,27 +187,52 @@ function ensureSilent(ws, acEntityIds) {
   }
 }
 
-// Estimate average Watts from cumulative kWh readings for log output
-function getEnergyInfo(acEntityId, now) {
-  const energyId = `${acEntityId.replace(/^climate\./, 'sensor.').replace(/_climate$/, '')}_total_energy_consumption`;
+// Read configured outdoor temperature entity (weather.* or sensor.*) for heartbeat logs
+function getOutdoorTempInfo() {
+  const entityId = state.config.outdoor_temp;
+  if (!entityId) {
+    return '';
+  }
+  const entity = state.states[entityId];
+  const raw = entityId.startsWith('weather.') ? entity?.attributes?.temperature : entity?.state;
+  const val = Number.parseFloat(raw);
+  return Number.isNaN(val) ? '' : ` outside=${val}°C`;
+}
+
+// Read direct power sensor if active (>0W seen), otherwise estimate Watts from cumulative kWh
+export function getEnergyInfo(acEntityId, now) {
+  const base = acEntityId.replace(/^climate\./, 'sensor.').replace(/_climate$/, '');
+  const energyId = `${base}_total_energy_consumption`;
   const rawKwh = Number.parseFloat(state.states[energyId]?.state);
+
+  const directRaw = state.states[`${base}_real_time_power`]?.state ?? state.states[`${base}_power`]?.state;
+  const directW = Number.parseFloat(directRaw);
+
+  const prevE = state.energyState[acEntityId];
+  const hasDirectPower = Boolean(prevE?.hasDirectPower || (!Number.isNaN(directW) && directW > 0));
+
+  if (hasDirectPower && !Number.isNaN(directW)) {
+    state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW: Math.round(directW), hasDirectPower: true };
+    const kwhPart = Number.isNaN(rawKwh) ? '' : ` kwh=${rawKwh}`;
+    return `${kwhPart} (${Math.round(directW)}W)`;
+  }
+
   if (Number.isNaN(rawKwh)) {
     return '';
   }
 
-  const prevE = state.energyState[acEntityId];
   let avgW = prevE?.avgW ?? null;
   if (prevE) {
     const dtHours = (now - prevE.ts) / HOUR_MS;
     const dKwh = rawKwh - prevE.kwh;
     if (dKwh > 0 && dtHours >= 1 / 60) {
       avgW = Math.round((dKwh / dtHours) * 1000);
-      state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW };
+      state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW, hasDirectPower: false };
     } else if (dKwh === 0 && dtHours >= 5 / 60) {
       avgW = 0;
     }
   } else {
-    state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW: null };
+    state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW: null, hasDirectPower: false };
   }
   return ` kwh=${rawKwh}${avgW !== null ? ` (~${avgW}W)` : ''}`;
 }
@@ -225,8 +258,14 @@ export function getSensorError(sensorId) {
 
 // Calculate the AC setpoint from the room sensor (fast-warmup, coast, cruise, or defrost hold)
 export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true) {
-  const clampedTarget = Math.min(MAX_AC_TEMP, Math.max(MIN_AC_TEMP, targetTemp));
-  if (!acConfig.temp_sensor || !useSensor) {
+  if (!acConfig.temp_sensor) {
+    return targetTemp;
+  }
+
+  const minTemp = Number.parseFloat(acConfig.min_temp);
+  const maxTemp = Number.parseFloat(acConfig.max_temp);
+  const clampedTarget = Math.min(maxTemp, Math.max(minTemp, targetTemp));
+  if (!useSensor) {
     return clampedTarget;
   }
 
@@ -265,18 +304,18 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   let modeTag = 'cruise';
 
   if (targetMode === 'heat' && rawError >= FAST_WARMUP_DELTA) {
-    // Blast at 30°C when room is at least 0.8°C below target
-    nextSetpoint = FAST_WARMUP_TEMP;
+    // Blast at maxTemp when room is at least 0.8°C below target
+    nextSetpoint = maxTemp;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'fast-warmup';
   } else if (targetMode === 'heat' && rawRoom >= targetTemp + COAST_DELTA) {
-    // Drop to 17°C floor once room is at least 0.3°C above target
-    nextSetpoint = MIN_AC_TEMP;
+    // Drop to minTemp floor once room is at least 0.3°C above target
+    nextSetpoint = minTemp;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'coast';
   } else {
     // Cruise band: adjust relative to smoothed AC temp, max 0.5°C per 5 minutes
-    const desired = Math.min(MAX_AC_TEMP, Math.max(MIN_AC_TEMP, internal + heatOffset + error * tempMultiplier));
+    const desired = Math.min(maxTemp, Math.max(minTemp, internal + heatOffset + error * tempMultiplier));
 
     if (!sameBlock || prev.modeTag === 'fast-warmup') {
       nextSetpoint = Number((Math.round(desired / step) * step).toFixed(1));
@@ -318,6 +357,245 @@ export function getTargetBlock(acEntityId, timeStr) {
   return target;
 }
 
+// Check presence and open windows; shut down active ACs and return true if house should be off
+function handleShutdownIfNeeded(ws, timeStr, isHeartbeat) {
+  const isGuest = Boolean(state.config.guest && state.states[state.config.guest]?.state === 'on');
+  const rawZone = state.states[state.config.zone]?.state;
+  const parsedZone = Number.parseFloat(rawZone);
+  const zoneUnknown = Boolean(state.config.zone && Number.isNaN(parsedZone));
+  if (zoneUnknown) {
+    log(`[WARN] Zone (${state.config.zone}) state is ${rawZone ?? 'missing'} — assuming home`);
+  }
+  const zoneCount = Number.isNaN(parsedZone) ? 0 : parsedZone;
+  const isHome = Boolean(!state.config.zone || zoneUnknown || zoneCount > 0 || isGuest);
+  if (isHeartbeat) {
+    log(`[HEARTBEAT] time=${timeStr} zone=${state.config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}${getOutdoorTempInfo()}`);
+  }
+
+  const openWindows = state.config.windows.filter(w => state.states[w]?.state === 'on');
+  if (isHome && openWindows.length === 0) {
+    return false;
+  }
+
+  state.lastScheduleKeys = {};
+  state.roomState = {};
+  const reason = !isHome
+    ? `House is empty (zone=${zoneCount}, guest=${isGuest})`
+    : `Open window(s): ${openWindows.map(w => state.states[w].attributes.friendly_name || w).join(', ')}`;
+
+  const activeAcs = state.config.acs
+    .map(ac => ac.entity_id)
+    .filter(id => {
+      const acState = state.states[id]?.state;
+      return acState && !['off', 'unavailable', 'unknown'].includes(acState);
+    });
+
+  if (activeAcs.length > 0) {
+    log(`[SHUTDOWN] ${reason} -> turning off ${activeAcs.join(', ')}`);
+    ensureSilent(ws, activeAcs);
+    callService(ws, 'climate', 'turn_off', activeAcs);
+    callService(ws, 'notify', 'notify', null, {
+      title: `🛑 Turning OFF the AC (${timeStr})`,
+      message: `Reason: ${reason}`
+    });
+  } else if (isHeartbeat) {
+    log(`[SKIP] ${reason} (all ACs already off)`);
+  }
+  return true;
+}
+
+// Evaluate one AC against its schedule block and queue any required commands into actions
+function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
+  const target = getTargetBlock(ac.entity_id, timeStr);
+  if (!target) {
+    if (isHeartbeat) {
+      log(`[SKIP] ${ac.entity_id}: no matching schedule block at ${timeStr}`);
+    }
+    return;
+  }
+
+  const s = state.states[ac.entity_id];
+
+  // Skip offline ACs and warn only after 5 continuous minutes offline
+  if (!s || ['unavailable', 'unknown'].includes(s.state)) {
+    if (!state.offlineSince[ac.entity_id]) {
+      state.offlineSince[ac.entity_id] = now;
+    }
+    const offlineMs = now - state.offlineSince[ac.entity_id];
+    if (isHeartbeat) {
+      log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'}, ${Math.round(offlineMs / MINUTE_MS)}m)`);
+    }
+    if (offlineMs >= OFFLINE_DEBOUNCE_MINUTES * MINUTE_MS && !state.offlineNotified.has(ac.entity_id)) {
+      actions.offlineAcs.push(ac.entity_id);
+      state.offlineNotified.add(ac.entity_id);
+    }
+    return;
+  }
+
+  delete state.offlineSince[ac.entity_id];
+  state.offlineNotified.delete(ac.entity_id);
+
+  // Handle scheduled off block for this AC
+  if (target.mode === 'off') {
+    delete state.lastScheduleKeys[ac.entity_id];
+    delete state.roomState[ac.entity_id];
+    if (s.state !== 'off') {
+      log(`[DECISION] ${ac.entity_id}: scheduled off (${target.time}), currently ${s.state} -> turn_off`);
+      actions.turnOff.push(ac.entity_id);
+    } else if (isHeartbeat) {
+      log(`[OK] ${ac.entity_id}: scheduled off (${target.time}), already off`);
+    }
+    return;
+  }
+
+  // Check paired external room sensor health (unavailable or stale)
+  const sensorError = ac.temp_sensor ? getSensorError(ac.temp_sensor) : null;
+  if (sensorError) {
+    log(`[WARN] ${ac.entity_id}: sensor error -> ${sensorError}`);
+    if (!state.offlineNotified.has(ac.temp_sensor)) {
+      actions.offlineSensors.push(sensorError);
+      state.offlineNotified.add(ac.temp_sensor);
+    }
+  } else if (ac.temp_sensor) {
+    state.offlineNotified.delete(ac.temp_sensor);
+  }
+
+  const effectiveTemp = getEffectiveTemp(ac, Number.parseFloat(target.temp), target.mode, target.time, !sensorError);
+  const rs = state.roomState[ac.entity_id];
+  const energyInfo = getEnergyInfo(ac.entity_id, now);
+  const actionInfo = s.attributes.hvac_action ? ` action=${s.attributes.hvac_action}` : '';
+  const sensorInfo = (rs
+    ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
+    : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + actionInfo + energyInfo;
+
+  const targetLed = target.led !== false;
+  const scheduleKey = `${target.time}|${target.mode}|${target.temp}|${target.fan}|${targetLed}`;
+
+  // Turn AC on or switch mode immediately if it doesn't match the schedule
+  if (s.state !== target.mode) {
+    log(`[DECISION] ${ac.entity_id}: mode ${s.state} -> ${target.mode}, set=${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}), fan=${target.fan || 'unchanged'} (block ${target.time})`);
+    actions.temp.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
+    if (target.fan) {
+      actions.fan.push({ entity_id: ac.entity_id, fan: target.fan });
+    }
+    actions.led.push({ entity_id: ac.entity_id, led: targetLed });
+    state.lastScheduleKeys[ac.entity_id] = scheduleKey;
+    actions.notify.push({ entity_id: ac.entity_id, target });
+    return;
+  }
+
+  // Compare current temp and fan speed against target
+  const currentTemp = Number.parseFloat(s.attributes.temperature);
+  const fanMismatch = target.fan && s.attributes.fan_mode !== target.fan;
+  const tempMismatch = currentTemp !== effectiveTemp;
+  const scheduleChanged = scheduleKey !== state.lastScheduleKeys[ac.entity_id];
+  state.lastScheduleKeys[ac.entity_id] = scheduleKey;
+
+  if (!tempMismatch && !fanMismatch) {
+    if (isHeartbeat) {
+      log(`[OK] ${ac.entity_id}: ${s.state} ${currentTemp}°C fan=${s.attributes.fan_mode} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
+    }
+    return;
+  }
+
+  if (tempMismatch) {
+    log(`[DECISION] ${ac.entity_id}: temp ${currentTemp}°C -> ${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
+    actions.temp.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
+  }
+  if (fanMismatch) {
+    log(`[DECISION] ${ac.entity_id}: fan ${s.attributes.fan_mode} -> ${target.fan} (block ${target.time})`);
+    actions.fan.push({ entity_id: ac.entity_id, fan: target.fan });
+  }
+  if ((tempMismatch || fanMismatch) && scheduleChanged) {
+    actions.led.push({ entity_id: ac.entity_id, led: targetLed });
+    actions.notify.push({ entity_id: ac.entity_id, target });
+  }
+}
+
+// Send all queued AC commands and notifications to Home Assistant
+function dispatchActions(ws, actions, timeStr) {
+  if (actions.turnOff.length > 0) {
+    ensureSilent(ws, actions.turnOff);
+    callService(ws, 'climate', 'turn_off', actions.turnOff);
+    const names = actions.turnOff.map(id => state.states[id]?.attributes?.friendly_name || id).join(', ');
+    callService(ws, 'notify', 'notify', null, {
+      title: `🛑 Turning OFF ${names} (${timeStr})`,
+      message: 'Reason: Scheduled off period'
+    });
+  }
+
+  const allUpdateIds = [...new Set([...actions.temp.map(a => a.entity_id), ...actions.fan.map(a => a.entity_id)])];
+  if (allUpdateIds.length > 0) {
+    ensureSilent(ws, allUpdateIds);
+
+    // Command 1: Temperature & Mode (Executes Immediately per AC for dynamic setpoint)
+    for (const { entity_id, temp, mode } of actions.temp) {
+      callService(ws, 'climate', 'set_temperature', [entity_id], {
+        temperature: temp,
+        hvac_mode: mode
+      });
+    }
+
+    // Command 2: Fan Speed (Staggered 3s only when temp was also sent; deduplicated per AC)
+    const tempUpdateSet = new Set(actions.temp.map(a => a.entity_id));
+    for (const { entity_id, fan } of actions.fan) {
+      if (state.pendingFanTimers[entity_id]) {
+        clearTimeout(state.pendingFanTimers[entity_id]);
+        delete state.pendingFanTimers[entity_id];
+      }
+      const sendFan = () => {
+        delete state.pendingFanTimers[entity_id];
+        const s = state.states[entity_id];
+        if (s && s.state !== 'off' && s.attributes?.fan_mode !== fan) {
+          callService(ws, 'climate', 'set_fan_mode', [entity_id], { fan_mode: fan });
+        }
+      };
+      if (tempUpdateSet.has(entity_id)) {
+        state.pendingFanTimers[entity_id] = setTimeout(sendFan, 3000);
+        state.pendingFanTimers[entity_id].unref();
+      } else {
+        sendFan();
+      }
+    }
+
+    // Command 3: Display LED (fire-once alongside schedule/mode transitions; never retried on ticks)
+    for (const { entity_id, led } of actions.led) {
+      const ledSwitchId = `${entity_id.replace(/^climate\./, 'switch.').replace(/_climate$/, '')}_screen_display`;
+      const ledState = state.states[ledSwitchId]?.state;
+      const desiredState = led ? 'on' : 'off';
+      if (ledState && ledState !== desiredState) {
+        callService(ws, 'switch', led ? 'turn_on' : 'turn_off', [ledSwitchId]);
+      }
+    }
+
+    // Notify on any schedule or mode transition (skipping silent dynamic temp tweaks)
+    if (actions.notify.length > 0) {
+      const summary = actions.notify
+        .map(({ entity_id, target }) => `${state.states[entity_id]?.attributes?.friendly_name || entity_id}: ${target.mode.toUpperCase()} ${target.temp}°C`)
+        .join(', ');
+      callService(ws, 'notify', 'notify', null, {
+        title: `🌡️ AC Schedule Enforced (${timeStr})`,
+        message: summary
+      });
+    }
+  }
+
+  if (actions.offlineAcs.length > 0) {
+    const deadNames = actions.offlineAcs.map(ac => state.states[ac]?.attributes?.friendly_name || ac).join(', ');
+    callService(ws, 'notify', 'notify', null, {
+      title: `⚠️ AC Offline Warning (${timeStr})`,
+      message: `Could not enforce the schedule because these AC units are unavailable/offline: ${deadNames}`
+    });
+  }
+
+  if (actions.offlineSensors.length > 0) {
+    callService(ws, 'notify', 'notify', null, {
+      title: `⚠️ Room Temp Sensor Offline (${timeStr})`,
+      message: `Falling back to AC internal sensor:\n${actions.offlineSensors.join('\n')}`
+    });
+  }
+}
+
 // Main check: verify master switch, presence, windows, and schedule, then send AC commands
 export function evaluateLogic(ws) {
   if (state.config.master && state.states[state.config.master]?.state !== 'on') {
@@ -329,252 +607,26 @@ export function evaluateLogic(ws) {
     return;
   }
 
-  // Current HH:MM in Home Assistant's timezone
-  const timeStr = new Date().toLocaleTimeString('en-GB', {
-    timeZone: haTimeZone,
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23'
-  });
-
+  const timeStr = getLocalTimeStr();
   const now = Date.now();
   const isHeartbeat = (now - lastHeartbeatAt) >= HEARTBEAT_MINUTES * MINUTE_MS;
 
-  // Check if anyone is home (assume home if zone sensor is unavailable)
-  const isGuest = Boolean(state.config.guest && state.states[state.config.guest]?.state === 'on');
-  const rawZone = state.states[state.config.zone]?.state;
-  const parsedZone = Number.parseFloat(rawZone);
-  const zoneUnknown = Boolean(state.config.zone && Number.isNaN(parsedZone));
-  if (zoneUnknown) {
-    log(`[WARN] Zone (${state.config.zone}) state is ${rawZone ?? 'missing'} — assuming home`);
-  }
-  const zoneCount = Number.isNaN(parsedZone) ? 0 : parsedZone;
-  const isHome = Boolean(!state.config.zone || zoneUnknown || zoneCount > 0 || isGuest);
-  if (isHeartbeat) {
-    log(`[HEARTBEAT] time=${timeStr} zone=${state.config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}`);
-  }
-
-  const openWindows = state.config.windows.filter(w => state.states[w]?.state === 'on');
-  const anyWindowOpen = openWindows.length > 0;
-
-  // Turn off all running ACs if the house is empty or a window is open
-  if (!isHome || anyWindowOpen) {
-    state.lastScheduleKeys = {};
-    state.roomState = {};
-    const reason = !isHome
-      ? `House is empty (zone=${zoneCount}, guest=${isGuest})`
-      : `Open window(s): ${openWindows.map(w => state.states[w].attributes.friendly_name || w).join(', ')}`;
-
-    // Filter ACs to only send turn_off commands to units genuinely active (ignoring offline/unknown units)
-    const activeAcs = state.config.acs
-      .map(ac => ac.entity_id)
-      .filter(id => {
-        const acState = state.states[id]?.state;
-        return acState && !['off', 'unavailable', 'unknown'].includes(acState);
-      });
-
-    if (activeAcs.length > 0) {
-      log(`[SHUTDOWN] ${reason} -> turning off ${activeAcs.join(', ')}`);
-      ensureSilent(ws, activeAcs);
-      callService(ws, 'climate', 'turn_off', activeAcs);
-      callService(ws, 'notify', 'notify', null, {
-        title: `🛑 Turning OFF the AC (${timeStr})`,
-        message: `Reason: ${reason}`
-      });
-    } else if (isHeartbeat) {
-      log(`[SKIP] ${reason} (all ACs already off)`);
-    }
+  if (handleShutdownIfNeeded(ws, timeStr, isHeartbeat)) {
     if (isHeartbeat) {
       lastHeartbeatAt = now;
     }
     return;
   }
 
-  // Decide what each AC needs: turn off, temp update, fan update, or offline warning
-  const acsToTurnOff = [];
-  const tempUpdates = [];
-  const fanUpdates = [];
-  const notifyUpdates = [];
-  const offlineAcsToWarn = [];
-  const offlineSensorsToWarn = [];
-
+  const actions = { turnOff: [], temp: [], fan: [], led: [], notify: [], offlineAcs: [], offlineSensors: [] };
   for (const ac of state.config.acs) {
-    const target = getTargetBlock(ac.entity_id, timeStr);
-    if (!target) {
-      if (isHeartbeat) {
-        log(`[SKIP] ${ac.entity_id}: no matching schedule block at ${timeStr}`);
-      }
-      continue;
-    }
-
-    const s = state.states[ac.entity_id];
-
-    // Skip offline ACs and warn only after 5 continuous minutes offline
-    if (!s || ['unavailable', 'unknown'].includes(s.state)) {
-      if (!state.offlineSince[ac.entity_id]) {
-        state.offlineSince[ac.entity_id] = now;
-      }
-      const offlineMs = now - state.offlineSince[ac.entity_id];
-      if (isHeartbeat) {
-        log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'}, ${Math.round(offlineMs / MINUTE_MS)}m)`);
-      }
-      if (offlineMs >= OFFLINE_DEBOUNCE_MINUTES * MINUTE_MS && !state.offlineNotified.has(ac.entity_id)) {
-        offlineAcsToWarn.push(ac.entity_id);
-        state.offlineNotified.add(ac.entity_id);
-      }
-      continue;
-    }
-
-    delete state.offlineSince[ac.entity_id];
-    state.offlineNotified.delete(ac.entity_id);
-
-    // Handle scheduled off block for this AC
-    if (target.mode === 'off') {
-      delete state.lastScheduleKeys[ac.entity_id];
-      delete state.roomState[ac.entity_id];
-      if (s.state !== 'off') {
-        log(`[DECISION] ${ac.entity_id}: scheduled off (${target.time}), currently ${s.state} -> turn_off`);
-        acsToTurnOff.push(ac.entity_id);
-      } else if (isHeartbeat) {
-        log(`[OK] ${ac.entity_id}: scheduled off (${target.time}), already off`);
-      }
-      continue;
-    }
-
-    // Check paired external room sensor health (unavailable or stale)
-    const sensorError = ac.temp_sensor ? getSensorError(ac.temp_sensor) : null;
-    if (sensorError) {
-      log(`[WARN] ${ac.entity_id}: sensor error -> ${sensorError}`);
-      if (!state.offlineNotified.has(ac.temp_sensor)) {
-        offlineSensorsToWarn.push(sensorError);
-        state.offlineNotified.add(ac.temp_sensor);
-      }
-    } else if (ac.temp_sensor) {
-      state.offlineNotified.delete(ac.temp_sensor);
-    }
-
-    const effectiveTemp = getEffectiveTemp(ac, Number.parseFloat(target.temp), target.mode, target.time, !sensorError);
-    const rs = state.roomState[ac.entity_id];
-    const energyInfo = getEnergyInfo(ac.entity_id, now);
-    const actionInfo = s.attributes.hvac_action ? ` action=${s.attributes.hvac_action}` : '';
-    const sensorInfo = (rs
-      ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
-      : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + actionInfo + energyInfo;
-
-    const scheduleKey = `${target.time}|${target.mode}|${target.temp}|${target.fan}`;
-
-    // Turn AC on or switch mode immediately if it doesn't match the schedule
-    if (s.state !== target.mode) {
-      log(`[DECISION] ${ac.entity_id}: mode ${s.state} -> ${target.mode}, set=${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}), fan=${target.fan || 'unchanged'} (block ${target.time})`);
-      tempUpdates.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
-      if (target.fan) {
-        fanUpdates.push({ entity_id: ac.entity_id, fan: target.fan });
-      }
-      state.lastScheduleKeys[ac.entity_id] = scheduleKey;
-      notifyUpdates.push({ entity_id: ac.entity_id, target });
-      continue;
-    }
-
-    // Compare current temp and fan speed against target
-    const currentTemp = Number.parseFloat(s.attributes.temperature);
-    const fanMismatch = target.fan && s.attributes.fan_mode !== target.fan;
-    const tempMismatch = currentTemp !== effectiveTemp;
-    const scheduleChanged = scheduleKey !== state.lastScheduleKeys[ac.entity_id];
-    state.lastScheduleKeys[ac.entity_id] = scheduleKey;
-
-    if (!tempMismatch && !fanMismatch) {
-      if (isHeartbeat) {
-        log(`[OK] ${ac.entity_id}: ${s.state} ${currentTemp}°C fan=${s.attributes.fan_mode} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
-      }
-      continue;
-    }
-
-    if (tempMismatch) {
-      log(`[DECISION] ${ac.entity_id}: temp ${currentTemp}°C -> ${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
-      tempUpdates.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
-    }
-    if (fanMismatch) {
-      log(`[DECISION] ${ac.entity_id}: fan ${s.attributes.fan_mode} -> ${target.fan} (block ${target.time})`);
-      fanUpdates.push({ entity_id: ac.entity_id, fan: target.fan });
-    }
-    if ((tempMismatch || fanMismatch) && scheduleChanged) {
-      notifyUpdates.push({ entity_id: ac.entity_id, target });
-    }
+    evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions);
   }
 
   if (isHeartbeat) {
     lastHeartbeatAt = now;
   }
-
-  // Send scheduled turn_off commands
-  if (acsToTurnOff.length > 0) {
-    ensureSilent(ws, acsToTurnOff);
-    callService(ws, 'climate', 'turn_off', acsToTurnOff);
-    const names = acsToTurnOff.map(id => state.states[id]?.attributes?.friendly_name || id).join(', ');
-    callService(ws, 'notify', 'notify', null, {
-      title: `🛑 Turning OFF ${names} (${timeStr})`,
-      message: 'Reason: Scheduled off period'
-    });
-  }
-
-  // Send temperature and fan updates (stagger fan by 3s if temp was also sent)
-  const allUpdateIds = [...new Set([...tempUpdates.map(a => a.entity_id), ...fanUpdates.map(a => a.entity_id)])];
-  if (allUpdateIds.length > 0) {
-    ensureSilent(ws, allUpdateIds);
-
-    // Command 1: Temperature & Mode (Executes Immediately per AC for dynamic setpoint)
-    for (const { entity_id, temp, mode } of tempUpdates) {
-      callService(ws, 'climate', 'set_temperature', [entity_id], {
-        temperature: temp,
-        hvac_mode: mode
-      });
-    }
-
-    // Command 2: Fan Speed (Staggered 3s only when temp was also sent to the same AC)
-    const tempUpdateSet = new Set(tempUpdates.map(a => a.entity_id));
-    for (const { entity_id, fan } of fanUpdates) {
-      const sendFan = () => {
-        const s = state.states[entity_id];
-        if (s && s.state !== 'off' && s.attributes?.fan_mode !== fan) {
-          callService(ws, 'climate', 'set_fan_mode', [entity_id], { fan_mode: fan });
-        }
-      };
-      if (tempUpdateSet.has(entity_id)) {
-        setTimeout(sendFan, 3000).unref();
-      } else {
-        sendFan();
-      }
-    }
-
-    // Notify on any schedule or mode transition (skipping silent dynamic temp tweaks)
-    if (notifyUpdates.length > 0) {
-      const summary = notifyUpdates
-        .map(({ entity_id, target }) => `${state.states[entity_id]?.attributes?.friendly_name || entity_id}: ${target.mode.toUpperCase()} ${target.temp}°C`)
-        .join(', ');
-      callService(ws, 'notify', 'notify', null, {
-        title: `🌡️ AC Schedule Enforced (${timeStr})`,
-        message: summary
-      });
-    }
-  }
-
-  // Send offline AC warnings
-  if (offlineAcsToWarn.length > 0) {
-    const deadNames = offlineAcsToWarn.map(ac => state.states[ac]?.attributes?.friendly_name || ac).join(', ');
-
-    callService(ws, 'notify', 'notify', null, {
-      title: `⚠️ AC Offline Warning (${timeStr})`,
-      message: `Could not enforce the schedule because these AC units are unavailable/offline: ${deadNames}`
-    });
-  }
-
-  // Send offline room sensor warnings
-  if (offlineSensorsToWarn.length > 0) {
-    callService(ws, 'notify', 'notify', null, {
-      title: `⚠️ Room Temp Sensor Offline (${timeStr})`,
-      message: `Falling back to AC internal sensor:\n${offlineSensorsToWarn.join('\n')}`
-    });
-  }
+  dispatchActions(ws, actions, timeStr);
 }
 
 // Run evaluateLogic every 60 seconds and clean up old logs
