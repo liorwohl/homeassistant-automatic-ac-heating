@@ -1,6 +1,6 @@
 {
   "name": "homeassistant-automatic-ac-heating",
-  "version": "1.0.47",
+  "version": "1.0.48",
   "type": "module",
   "main": "server.js",
   "scripts": {

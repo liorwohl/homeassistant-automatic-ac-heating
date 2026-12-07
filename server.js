@@ -18,8 +18,10 @@ const RATE_LIMIT_MINUTES = 5;
 const HEARTBEAT_MINUTES = 15;
 const OFFLINE_DEBOUNCE_MINUTES = 5;
 const FAST_WARMUP_DELTA = 0.8;
+const FAST_WARMUP_HYSTERESIS = 0.2;
 const COAST_DELTA = 0.3;
 const FAN_HYSTERESIS = 0.2;
+const DEFROST_DROP_DELTA = 4;
 const token = process.env.SUPERVISOR_TOKEN;
 
 // Shared state used by the automation and unit tests
@@ -282,8 +284,9 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const prev = state.roomState[acConfig.entity_id];
   const sameBlock = prev?.blockTime === blockTime;
 
-  // Hold setpoint during defrost so cold coil temps don't drag it down
-  if (targetMode === 'heat' && attributes?.hvac_action === 'defrosting' && sameBlock) {
+  // Hold setpoint during defrost (explicit hvac_action or sudden >=4°C coil drop while heating)
+  const isCoilDrop = attributes?.hvac_action === 'heating' && prev?.modeTag !== 'coast' && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
+  if (targetMode === 'heat' && sameBlock && (attributes?.hvac_action === 'defrosting' || isCoilDrop)) {
     state.roomState[acConfig.entity_id] = { ...prev, rawRoom, rawInternal, lastTick: now, modeTag: 'defrost-hold' };
     return prev.setpoint;
   }
@@ -300,12 +303,15 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const rawError = targetTemp - rawRoom;
   const error = targetTemp - room;
 
+  const inFastWarmup = sameBlock && prev.modeTag === 'fast-warmup';
+  const warmupThreshold = inFastWarmup ? FAST_WARMUP_DELTA - FAST_WARMUP_HYSTERESIS : FAST_WARMUP_DELTA;
+
   let nextSetpoint;
   let lastChange;
   let modeTag = 'cruise';
 
-  if (targetMode === 'heat' && rawError >= FAST_WARMUP_DELTA) {
-    // Blast at maxTemp when room is at least 0.8°C below target
+  if (targetMode === 'heat' && rawError >= warmupThreshold) {
+    // Blast at maxTemp when room is >= 0.8°C below target (exit only below 0.6°C)
     nextSetpoint = maxTemp;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'fast-warmup';

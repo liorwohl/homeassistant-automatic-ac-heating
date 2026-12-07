@@ -93,12 +93,17 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 16);
   });
 
-  it('hands back to proportional cruise cleanly once room warms within 0.8°C of target', () => {
+  it('holds fast-warmup with 0.2°C hysteresis and hands back to cruise below 0.6°C error', () => {
     state.states[SENSOR_ID].state = '15.5';
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 3 };
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 30);
 
-    // Room warms to 16.5°C (within 0.8°C of 17°C): drops out of fast-warmup into cruise band
+    // 0.7°C below target: stays in fast-warmup due to 0.2°C hysteresis
+    state.states[SENSOR_ID].state = '16.3';
+    state.roomState[AC_ID].lastTick = Date.now() - 5 * 60000;
+    assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 30);
+
+    // 0.5°C below target: drops out of fast-warmup into cruise band
     state.states[SENSOR_ID].state = '16.5';
     state.roomState[AC_ID].lastTick = Date.now() - 20 * 60000;
     const cruiseTemp = getEffectiveTemp(ac, 17, 'heat', '05:00');
@@ -126,6 +131,22 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 19);
     assert.equal(state.roomState[AC_ID].modeTag, 'defrost-hold');
     assert.equal(state.roomState[AC_ID].internal, 19);
+  });
+
+  it('holds setpoint when acTemp plunges >=4°C while hvac_action still reports heating', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 3 };
+    state.states[AC_ID].attributes.current_temperature = 27;
+    const initial = getEffectiveTemp(ac, 17, 'heat', '05:00');
+
+    // Coil plunges to 15.5°C during Midea defrost while hvac_action stays 'heating'
+    state.roomState[AC_ID].lastTick = Date.now() - 5 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 5 * 60000;
+    state.states[AC_ID].attributes.current_temperature = 15.5;
+    state.states[AC_ID].attributes.hvac_action = 'heating';
+
+    assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), initial);
+    assert.equal(state.roomState[AC_ID].modeTag, 'defrost-hold');
+    assert.equal(state.roomState[AC_ID].internal, 27);
   });
 
   it('ignores heat_offset in cool mode', () => {
