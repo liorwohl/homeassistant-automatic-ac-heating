@@ -19,6 +19,7 @@ const HEARTBEAT_MINUTES = 15;
 const OFFLINE_DEBOUNCE_MINUTES = 5;
 const FAST_WARMUP_DELTA = 0.8;
 const COAST_DELTA = 0.3;
+const FAN_HYSTERESIS = 0.2;
 const token = process.env.SUPERVISOR_TOKEN;
 
 // Shared state used by the automation and unit tests
@@ -334,8 +335,56 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     }
   }
 
-  state.roomState[acConfig.entity_id] = { room, internal, rawRoom, rawInternal, setpoint: nextSetpoint, blockTime, lastTick: now, lastChange, modeTag };
+  state.roomState[acConfig.entity_id] = {
+    room,
+    internal,
+    rawRoom,
+    rawInternal,
+    setpoint: nextSetpoint,
+    fan: sameBlock ? prev?.fan : undefined,
+    blockTime,
+    lastTick: now,
+    lastChange,
+    modeTag
+  };
   return nextSetpoint;
+}
+
+// Compute low/medium/high fan speed from real room temp delta when schedule fan is 'auto'
+export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, useSensor = true) {
+  if (targetFan !== 'auto' || !acConfig.temp_sensor || !useSensor || !['heat', 'cool'].includes(targetMode)) {
+    return targetFan;
+  }
+
+  const rs = state.roomState[acConfig.entity_id];
+  const rawRoom = rs?.rawRoom ?? Number.parseFloat(state.states[acConfig.temp_sensor]?.state);
+  if (Number.isNaN(rawRoom)) {
+    return targetFan;
+  }
+
+  const prevFan = rs?.fan;
+  if (rs?.modeTag === 'defrost-hold' && prevFan) {
+    return prevFan;
+  }
+
+  const demand = targetMode === 'heat' ? targetTemp - rawRoom : rawRoom - targetTemp;
+  let fan;
+  if (demand >= FAST_WARMUP_DELTA) {
+    fan = 'high';
+  } else if (prevFan === 'high' && demand >= FAST_WARMUP_DELTA - FAN_HYSTERESIS) {
+    fan = 'high';
+  } else if (demand >= COAST_DELTA) {
+    fan = 'medium';
+  } else if (prevFan === 'medium' && demand >= COAST_DELTA - FAN_HYSTERESIS) {
+    fan = 'medium';
+  } else {
+    fan = 'low';
+  }
+
+  if (rs) {
+    rs.fan = fan;
+  }
+  return fan;
 }
 
 // Find the active schedule block for an AC at the given HH:MM time (specific AC beats 'all')
@@ -460,7 +509,9 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
     state.offlineNotified.delete(ac.temp_sensor);
   }
 
-  const effectiveTemp = getEffectiveTemp(ac, Number.parseFloat(target.temp), target.mode, target.time, !sensorError);
+  const targetTemp = Number.parseFloat(target.temp);
+  const effectiveTemp = getEffectiveTemp(ac, targetTemp, target.mode, target.time, !sensorError);
+  const effectiveFan = getEffectiveFan(ac, target.fan, targetTemp, target.mode, !sensorError);
   const rs = state.roomState[ac.entity_id];
   const energyInfo = getEnergyInfo(ac.entity_id, now);
   const actionInfo = s.attributes.hvac_action ? ` action=${s.attributes.hvac_action}` : '';
@@ -473,10 +524,10 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
 
   // Turn AC on or switch mode immediately if it doesn't match the schedule
   if (s.state !== target.mode) {
-    log(`[DECISION] ${ac.entity_id}: mode ${s.state} -> ${target.mode}, set=${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}), fan=${target.fan || 'unchanged'} (block ${target.time})`);
+    log(`[DECISION] ${ac.entity_id}: mode ${s.state} -> ${target.mode}, set=${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}), fan=${effectiveFan || 'unchanged'} (block ${target.time})`);
     actions.temp.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
-    if (target.fan) {
-      actions.fan.push({ entity_id: ac.entity_id, fan: target.fan });
+    if (effectiveFan) {
+      actions.fan.push({ entity_id: ac.entity_id, fan: effectiveFan });
     }
     actions.led.push({ entity_id: ac.entity_id, led: targetLed });
     state.lastScheduleKeys[ac.entity_id] = scheduleKey;
@@ -486,7 +537,7 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
 
   // Compare current temp and fan speed against target
   const currentTemp = Number.parseFloat(s.attributes.temperature);
-  const fanMismatch = target.fan && s.attributes.fan_mode !== target.fan;
+  const fanMismatch = effectiveFan && s.attributes.fan_mode !== effectiveFan;
   const tempMismatch = currentTemp !== effectiveTemp;
   const scheduleChanged = scheduleKey !== state.lastScheduleKeys[ac.entity_id];
   state.lastScheduleKeys[ac.entity_id] = scheduleKey;
@@ -503,8 +554,8 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
     actions.temp.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
   }
   if (fanMismatch) {
-    log(`[DECISION] ${ac.entity_id}: fan ${s.attributes.fan_mode} -> ${target.fan} (block ${target.time})`);
-    actions.fan.push({ entity_id: ac.entity_id, fan: target.fan });
+    log(`[DECISION] ${ac.entity_id}: fan ${s.attributes.fan_mode} -> ${effectiveFan} (block ${target.time})`);
+    actions.fan.push({ entity_id: ac.entity_id, fan: effectiveFan });
   }
   if ((tempMismatch || fanMismatch) && scheduleChanged) {
     actions.led.push({ entity_id: ac.entity_id, led: targetLed });
