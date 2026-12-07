@@ -10,6 +10,7 @@ app.use(express.static(import.meta.dirname));
 
 // File paths, timing limits, and heating thresholds
 const DATA_FILE = '/data/config.json';
+const AWAY_STATE_FILE = '/data/away-state.json';
 const LOG_DIR = '/data/logs';
 const MINUTE_MS = 60000;
 const HOUR_MS = 3600000;
@@ -17,6 +18,7 @@ const MAX_SENSOR_AGE_HOURS = 2;
 const RATE_LIMIT_MINUTES = 5;
 const HEARTBEAT_MINUTES = 15;
 const OFFLINE_DEBOUNCE_MINUTES = 5;
+const WINDOW_DEBOUNCE_MINUTES = 3;
 const AWAY_PROMPT_REPEAT_MINUTES = 20;
 const AWAY_PROMPT_TAG = 'ac_away_prompt';
 const FAST_WARMUP_DELTA = 0.8;
@@ -36,6 +38,7 @@ export const state = {
   pendingFanTimers: {},
   offlineSince: {},
   offlineNotified: new Set(), // Memory tracker to prevent offline notification spam every 60 seconds
+  windowOpenSince: {},
   awayDecision: null, // null (unanswered), 'off', or 'keep'
   lastAwayPromptAt: 0
 };
@@ -130,13 +133,44 @@ function log(...args) {
   }
 }
 
-// Load saved config from disk on startup
+// Persist away decision to disk so restarts while away don't reset it
+export function saveAwayState(filePath = AWAY_STATE_FILE) {
+  if (!token && filePath === AWAY_STATE_FILE) {
+    return;
+  }
+  try {
+    fs.writeFileSync(filePath, JSON.stringify({
+      awayDecision: state.awayDecision,
+      lastAwayPromptAt: state.lastAwayPromptAt
+    }));
+  } catch (err) {
+    log('[AWAY STATE WRITE ERROR]', err.message);
+  }
+}
+
+// Restore persisted away decision on startup
+export function loadAwayState(filePath = AWAY_STATE_FILE) {
+  if (!fs.existsSync(filePath)) {
+    return;
+  }
+  try {
+    const saved = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    state.awayDecision = saved.awayDecision ?? null;
+    state.lastAwayPromptAt = saved.lastAwayPromptAt ?? 0;
+    log(`[AWAY] Restored persisted state: decision=${state.awayDecision}, lastPrompt=${state.lastAwayPromptAt}`);
+  } catch (err) {
+    log('[AWAY STATE READ ERROR]', err.message);
+  }
+}
+
+// Load saved config and persisted away state from disk on startup
 if (fs.existsSync(DATA_FILE)) {
   state.config = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
   log('[CONFIG] Loaded:', JSON.stringify(state.config, null, 2));
 } else {
   log('[CONFIG] No config file found, using defaults:', JSON.stringify(state.config, null, 2));
 }
+loadAwayState();
 rebuildRelevantEntities();
 
 // Return a short diff string when a watched entity changes, or null for noisy attribute updates
@@ -235,12 +269,14 @@ export function handleNotificationAction(ws, action) {
     log('[AWAY] User chose AC_AWAY_OFF -> turning off ACs');
     state.awayDecision = 'off';
     state.lastAwayPromptAt = 0;
+    saveAwayState();
     clearAwayPrompt(ws);
     evaluateLogic(ws);
   } else if (action === 'AC_AWAY_KEEP') {
     log('[AWAY] User chose AC_AWAY_KEEP -> keeping ACs on while away');
     state.awayDecision = 'keep';
     state.lastAwayPromptAt = 0;
+    saveAwayState();
     clearAwayPrompt(ws);
   }
 }
@@ -510,11 +546,23 @@ function handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat) {
   if (isHome && (state.awayDecision !== null || state.lastAwayPromptAt > 0)) {
     state.awayDecision = null;
     state.lastAwayPromptAt = 0;
+    saveAwayState();
     clearAwayPrompt(ws);
   }
 
-  // Open windows always shut down ACs immediately
-  const openWindows = state.config.windows.filter(w => state.states[w]?.state === 'on');
+  // Open windows shut down ACs only after staying open for 3 continuous minutes
+  for (const w of state.config.windows) {
+    if (state.states[w]?.state === 'on') {
+      if (!state.windowOpenSince[w]) {
+        state.windowOpenSince[w] = now;
+      }
+    } else {
+      delete state.windowOpenSince[w];
+    }
+  }
+  const openWindows = state.config.windows.filter(
+    w => state.windowOpenSince[w] && (now - state.windowOpenSince[w]) >= WINDOW_DEBOUNCE_MINUTES * MINUTE_MS
+  );
   if (openWindows.length > 0) {
     const reason = `Open window(s): ${openWindows.map(w => state.states[w].attributes.friendly_name || w).join(', ')}`;
     shutdownActiveAcs(ws, reason, timeStr, isHeartbeat);
@@ -544,6 +592,7 @@ function handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat) {
 
   if (activeAcs.length > 0 && (now - state.lastAwayPromptAt) >= AWAY_PROMPT_REPEAT_MINUTES * MINUTE_MS) {
     state.lastAwayPromptAt = now;
+    saveAwayState();
     sendAwayPrompt(ws, timeStr);
   }
 
@@ -904,6 +953,7 @@ app.post('/api/config', (req, res) => {
   state.config.acs = state.config.acs.filter(ac => ac.entity_id);
   state.roomState = {};
   state.lastScheduleKeys = {};
+  state.windowOpenSince = {};
   lastHeartbeatAt = 0;
   rebuildRelevantEntities();
   fs.writeFileSync(DATA_FILE, JSON.stringify(state.config, null, 2));

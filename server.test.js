@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { describeStateChange, getEffectiveTemp, getEffectiveFan, getTargetBlock, getSensorError, getEnergyInfo, handleNotificationAction, evaluateLogic, state } from './server.js';
+import { describeStateChange, getEffectiveTemp, getEffectiveFan, getTargetBlock, getSensorError, getEnergyInfo, handleNotificationAction, saveAwayState, loadAwayState, evaluateLogic, state } from './server.js';
 
 const AC_ID = 'climate.152832117696006_climate';
 const AC2_ID = 'climate.153931629323181_climate';
@@ -17,6 +20,7 @@ function resetState() {
   state.lastScheduleKeys = {};
   state.offlineSince = {};
   state.offlineNotified = new Set();
+  state.windowOpenSince = {};
   state.awayDecision = null;
   state.lastAwayPromptAt = 0;
   state.config = {
@@ -309,6 +313,28 @@ describe('getSensorError', () => {
   });
 });
 
+describe('away state persistence', () => {
+  beforeEach(resetState);
+
+  it('saves and restores awayDecision and lastAwayPromptAt across restarts', () => {
+    const tmpFile = path.join(os.tmpdir(), `ac-away-state-${Date.now()}.json`);
+    try {
+      state.awayDecision = 'off';
+      state.lastAwayPromptAt = 1700000000000;
+      saveAwayState(tmpFile);
+
+      state.awayDecision = null;
+      state.lastAwayPromptAt = 0;
+      loadAwayState(tmpFile);
+
+      assert.equal(state.awayDecision, 'off');
+      assert.equal(state.lastAwayPromptAt, 1700000000000);
+    } finally {
+      fs.rmSync(tmpFile, { force: true });
+    }
+  });
+});
+
 describe('evaluateLogic', () => {
   beforeEach(resetState);
 
@@ -412,11 +438,24 @@ describe('evaluateLogic', () => {
     assert.equal(sent.find(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_away_prompt'), undefined);
   });
 
-  it('turns off active ACs when a monitored window is open', () => {
+  it('debounces open-window shutoff for 3 continuous minutes before turning off ACs', () => {
     state.states[WINDOW_ID].state = 'on';
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
+    // Just opened: records timestamp, does NOT shut down yet
+    evaluateLogic(fakeWs);
+    assert.equal(sent.find(m => m.domain === 'climate' && m.service === 'turn_off'), undefined);
+    assert.ok(state.windowOpenSince[WINDOW_ID]);
+
+    // Closed before 3 minutes: clears timer
+    state.states[WINDOW_ID].state = 'off';
+    evaluateLogic(fakeWs);
+    assert.equal(state.windowOpenSince[WINDOW_ID], undefined);
+
+    // Open for 3 minutes: shuts down ACs
+    state.states[WINDOW_ID].state = 'on';
+    state.windowOpenSince[WINDOW_ID] = Date.now() - 3 * 60000;
     evaluateLogic(fakeWs);
 
     const turnOff = sent.find(m => m.domain === 'climate' && m.service === 'turn_off');
