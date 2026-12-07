@@ -1,6 +1,6 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { describeStateChange, getEffectiveTemp, getEffectiveFan, getTargetBlock, getSensorError, getEnergyInfo, evaluateLogic, state } from './server.js';
+import { describeStateChange, getEffectiveTemp, getEffectiveFan, getTargetBlock, getSensorError, getEnergyInfo, handleNotificationAction, evaluateLogic, state } from './server.js';
 
 const AC_ID = 'climate.152832117696006_climate';
 const AC2_ID = 'climate.153931629323181_climate';
@@ -17,6 +17,8 @@ function resetState() {
   state.lastScheduleKeys = {};
   state.offlineSince = {};
   state.offlineNotified = new Set();
+  state.awayDecision = null;
+  state.lastAwayPromptAt = 0;
   state.config = {
     acs: [{ entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 3 }],
     windows: [WINDOW_ID],
@@ -319,16 +321,71 @@ describe('evaluateLogic', () => {
     assert.equal(sent.length, 0);
   });
 
-  it('turns off active ACs when zone.home is 0 and guest mode is off', () => {
+  it('keeps ACs on by default when zone.home is 0 and sends urgent prompt every 20 minutes', () => {
     state.states['zone.home'].state = '0';
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    // First tick: sends urgent actionable prompt, does NOT turn off AC
+    evaluateLogic(fakeWs);
+    assert.equal(sent.find(m => m.domain === 'climate' && m.service === 'turn_off'), undefined);
+    const prompts1 = sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_away_prompt');
+    assert.equal(prompts1.length, 1);
+    assert.equal(prompts1[0].service_data.data.priority, 'high');
+    assert.equal(prompts1[0].service_data.data.actions.length, 2);
+
+    // 10 minutes later: does not re-prompt yet
+    state.lastAwayPromptAt = Date.now() - 10 * 60000;
+    evaluateLogic(fakeWs);
+    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_away_prompt').length, 1);
+
+    // 20 minutes later: re-prompts
+    state.lastAwayPromptAt = Date.now() - 20 * 60000;
+    evaluateLogic(fakeWs);
+    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_away_prompt').length, 2);
+  });
+
+  it('turns off ACs and clears prompt when user taps AC_AWAY_OFF', () => {
+    state.states['zone.home'].state = '0';
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    handleNotificationAction(fakeWs, 'AC_AWAY_OFF');
+
+    const clearCall = sent.find(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification');
+    assert.ok(clearCall, 'expected clear_notification');
+    const turnOff = sent.find(m => m.domain === 'climate' && m.service === 'turn_off');
+    assert.ok(turnOff, 'expected climate.turn_off service call');
+    assert.deepEqual(turnOff.target.entity_id, [AC_ID]);
+  });
+
+  it('keeps ACs on, clears prompt, and stops re-prompting when user taps AC_AWAY_KEEP', () => {
+    state.states['zone.home'].state = '0';
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    handleNotificationAction(fakeWs, 'AC_AWAY_KEEP');
+    evaluateLogic(fakeWs);
+
+    assert.equal(sent.find(m => m.domain === 'climate' && m.service === 'turn_off'), undefined);
+    const clearCall = sent.find(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification');
+    assert.ok(clearCall);
+    const rePrompts = sent.filter(m => m.domain === 'notify' && m.service_data?.data?.actions);
+    assert.equal(rePrompts.length, 0);
+  });
+
+  it('resets away decision and clears notification when returning home', () => {
+    state.awayDecision = 'keep';
+    state.lastAwayPromptAt = Date.now();
+    state.states['zone.home'].state = '1';
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
     evaluateLogic(fakeWs);
 
-    const turnOff = sent.find(m => m.domain === 'climate' && m.service === 'turn_off');
-    assert.ok(turnOff, 'expected climate.turn_off service call');
-    assert.deepEqual(turnOff.target.entity_id, [AC_ID]);
+    assert.equal(state.awayDecision, null);
+    assert.equal(state.lastAwayPromptAt, 0);
+    assert.ok(sent.find(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification'));
   });
 
   it('does not falsely shut down when zone.home is unavailable or unknown', () => {
@@ -342,7 +399,7 @@ describe('evaluateLogic', () => {
     assert.equal(turnOff, undefined);
   });
 
-  it('keeps ACs running when zone.home is 0 if guest mode is on', () => {
+  it('keeps ACs running without prompting when zone.home is 0 if guest mode is on', () => {
     state.config.guest = 'input_boolean.guest';
     state.states['zone.home'].state = '0';
     state.states['input_boolean.guest'] = { state: 'on' };
@@ -351,8 +408,8 @@ describe('evaluateLogic', () => {
 
     evaluateLogic(fakeWs);
 
-    const turnOff = sent.find(m => m.domain === 'climate' && m.service === 'turn_off');
-    assert.equal(turnOff, undefined);
+    assert.equal(sent.find(m => m.domain === 'climate' && m.service === 'turn_off'), undefined);
+    assert.equal(sent.find(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_away_prompt'), undefined);
   });
 
   it('turns off active ACs when a monitored window is open', () => {

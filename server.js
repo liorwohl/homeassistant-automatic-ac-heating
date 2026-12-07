@@ -17,6 +17,8 @@ const MAX_SENSOR_AGE_HOURS = 2;
 const RATE_LIMIT_MINUTES = 5;
 const HEARTBEAT_MINUTES = 15;
 const OFFLINE_DEBOUNCE_MINUTES = 5;
+const AWAY_PROMPT_REPEAT_MINUTES = 20;
+const AWAY_PROMPT_TAG = 'ac_away_prompt';
 const FAST_WARMUP_DELTA = 0.8;
 const FAST_WARMUP_HYSTERESIS = 0.2;
 const COAST_DELTA = 0.3;
@@ -33,7 +35,9 @@ export const state = {
   lastScheduleKeys: {},
   pendingFanTimers: {},
   offlineSince: {},
-  offlineNotified: new Set() // Memory tracker to prevent offline notification spam every 60 seconds
+  offlineNotified: new Set(), // Memory tracker to prevent offline notification spam every 60 seconds
+  awayDecision: null, // null (unanswered), 'off', or 'keep'
+  lastAwayPromptAt: 0
 };
 
 // WebSocket, timer, and entity-tracking variables
@@ -187,6 +191,57 @@ function ensureSilent(ws, acEntityIds) {
 
   if (switchesToMute.length > 0) {
     callService(ws, 'switch', 'turn_off', switchesToMute);
+  }
+}
+
+// Send an urgent, high-visibility actionable notification asking whether to turn off the ACs
+function sendAwayPrompt(ws, timeStr) {
+  log(`[AWAY] House empty — asking whether to turn off ACs (${timeStr})`);
+  callService(ws, 'notify', 'notify', null, {
+    title: `🚨 Left the house — AC is still ON (${timeStr})`,
+    message: 'Out for more than 4 hours? Tap a button (defaults to keeping AC ON).',
+    data: {
+      tag: AWAY_PROMPT_TAG,
+      ttl: 0,
+      priority: 'high',
+      importance: 'high',
+      channel: 'ac_away_urgent',
+      persistent: true,
+      sticky: true,
+      color: '#ff3b30',
+      ledColor: 'red',
+      vibrationPattern: '100, 1000, 100, 1000, 100',
+      notification_icon: 'mdi:home-alert',
+      'interruption-level': 'time-sensitive',
+      actions: [
+        { action: 'AC_AWAY_OFF', title: 'Yes, turn OFF' },
+        { action: 'AC_AWAY_KEEP', title: 'No, keep ON' }
+      ]
+    }
+  });
+}
+
+// Dismiss the away prompt on all devices once answered or when someone returns home
+function clearAwayPrompt(ws) {
+  callService(ws, 'notify', 'notify', null, {
+    message: 'clear_notification',
+    data: { tag: AWAY_PROMPT_TAG }
+  });
+}
+
+// Handle Yes/No button taps from the Companion App away prompt
+export function handleNotificationAction(ws, action) {
+  if (action === 'AC_AWAY_OFF') {
+    log('[AWAY] User chose AC_AWAY_OFF -> turning off ACs');
+    state.awayDecision = 'off';
+    state.lastAwayPromptAt = 0;
+    clearAwayPrompt(ws);
+    evaluateLogic(ws);
+  } else if (action === 'AC_AWAY_KEEP') {
+    log('[AWAY] User chose AC_AWAY_KEEP -> keeping ACs on while away');
+    state.awayDecision = 'keep';
+    state.lastAwayPromptAt = 0;
+    clearAwayPrompt(ws);
   }
 }
 
@@ -412,32 +467,10 @@ export function getTargetBlock(acEntityId, timeStr) {
   return target;
 }
 
-// Check presence and open windows; shut down active ACs and return true if house should be off
-function handleShutdownIfNeeded(ws, timeStr, isHeartbeat) {
-  const isGuest = Boolean(state.config.guest && state.states[state.config.guest]?.state === 'on');
-  const rawZone = state.states[state.config.zone]?.state;
-  const parsedZone = Number.parseFloat(rawZone);
-  const zoneUnknown = Boolean(state.config.zone && Number.isNaN(parsedZone));
-  if (zoneUnknown) {
-    log(`[WARN] Zone (${state.config.zone}) state is ${rawZone ?? 'missing'} — assuming home`);
-  }
-  const zoneCount = Number.isNaN(parsedZone) ? 0 : parsedZone;
-  const isHome = Boolean(!state.config.zone || zoneUnknown || zoneCount > 0 || isGuest);
-  if (isHeartbeat) {
-    log(`[HEARTBEAT] time=${timeStr} zone=${state.config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}${getOutdoorTempInfo()}`);
-  }
-
-  const openWindows = state.config.windows.filter(w => state.states[w]?.state === 'on');
-  if (isHome && openWindows.length === 0) {
-    return false;
-  }
-
+// Shut down active ACs and notify with the given reason
+function shutdownActiveAcs(ws, reason, timeStr, isHeartbeat) {
   state.lastScheduleKeys = {};
   state.roomState = {};
-  const reason = !isHome
-    ? `House is empty (zone=${zoneCount}, guest=${isGuest})`
-    : `Open window(s): ${openWindows.map(w => state.states[w].attributes.friendly_name || w).join(', ')}`;
-
   const activeAcs = state.config.acs
     .map(ac => ac.entity_id)
     .filter(id => {
@@ -456,7 +489,65 @@ function handleShutdownIfNeeded(ws, timeStr, isHeartbeat) {
   } else if (isHeartbeat) {
     log(`[SKIP] ${reason} (all ACs already off)`);
   }
-  return true;
+}
+
+// Check presence and open windows; shut down active ACs or prompt user when away
+function handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat) {
+  const isGuest = Boolean(state.config.guest && state.states[state.config.guest]?.state === 'on');
+  const rawZone = state.states[state.config.zone]?.state;
+  const parsedZone = Number.parseFloat(rawZone);
+  const zoneUnknown = Boolean(state.config.zone && Number.isNaN(parsedZone));
+  if (zoneUnknown) {
+    log(`[WARN] Zone (${state.config.zone}) state is ${rawZone ?? 'missing'} — assuming home`);
+  }
+  const zoneCount = Number.isNaN(parsedZone) ? 0 : parsedZone;
+  const isHome = Boolean(!state.config.zone || zoneUnknown || zoneCount > 0 || isGuest);
+  if (isHeartbeat) {
+    log(`[HEARTBEAT] time=${timeStr} zone=${state.config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}${getOutdoorTempInfo()}`);
+  }
+
+  // Clear away prompt and reset decision once someone is back home
+  if (isHome && (state.awayDecision !== null || state.lastAwayPromptAt > 0)) {
+    state.awayDecision = null;
+    state.lastAwayPromptAt = 0;
+    clearAwayPrompt(ws);
+  }
+
+  // Open windows always shut down ACs immediately
+  const openWindows = state.config.windows.filter(w => state.states[w]?.state === 'on');
+  if (openWindows.length > 0) {
+    const reason = `Open window(s): ${openWindows.map(w => state.states[w].attributes.friendly_name || w).join(', ')}`;
+    shutdownActiveAcs(ws, reason, timeStr, isHeartbeat);
+    return true;
+  }
+
+  if (isHome) {
+    return false;
+  }
+
+  // House is empty: act on user's decision, or prompt every 20 minutes while keeping AC on by default
+  if (state.awayDecision === 'off') {
+    shutdownActiveAcs(ws, `House is empty (zone=${zoneCount}, guest=${isGuest})`, timeStr, isHeartbeat);
+    return true;
+  }
+
+  if (state.awayDecision === 'keep') {
+    return false;
+  }
+
+  const activeAcs = state.config.acs
+    .map(ac => ac.entity_id)
+    .filter(id => {
+      const acState = state.states[id]?.state;
+      return acState && !['off', 'unavailable', 'unknown'].includes(acState);
+    });
+
+  if (activeAcs.length > 0 && (now - state.lastAwayPromptAt) >= AWAY_PROMPT_REPEAT_MINUTES * MINUTE_MS) {
+    state.lastAwayPromptAt = now;
+    sendAwayPrompt(ws, timeStr);
+  }
+
+  return false;
 }
 
 // Evaluate one AC against its schedule block and queue any required commands into actions
@@ -668,7 +759,7 @@ export function evaluateLogic(ws) {
   const now = Date.now();
   const isHeartbeat = (now - lastHeartbeatAt) >= HEARTBEAT_MINUTES * MINUTE_MS;
 
-  if (handleShutdownIfNeeded(ws, timeStr, isHeartbeat)) {
+  if (handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat)) {
     if (isHeartbeat) {
       lastHeartbeatAt = now;
     }
@@ -738,6 +829,7 @@ function connectWebSocket() {
       ws.send(JSON.stringify({ id: getStatesId, type: 'get_states' }));
 
       ws.send(JSON.stringify({ id: msgId++, type: 'subscribe_events', event_type: 'state_changed' }));
+      ws.send(JSON.stringify({ id: msgId++, type: 'subscribe_events', event_type: 'mobile_app_notification_action' }));
     }
 
     if (msg.type === 'result') {
@@ -754,6 +846,10 @@ function connectWebSocket() {
         evaluateLogic(ws);
         resetPeriodicTimer();
       }
+    }
+
+    if (msg.type === 'event' && msg.event.event_type === 'mobile_app_notification_action') {
+      handleNotificationAction(ws, msg.event.data?.action);
     }
 
     if (msg.type === 'event' && msg.event.event_type === 'state_changed') {
