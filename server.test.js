@@ -9,6 +9,8 @@ const AC_ID = 'climate.152832117696006_climate';
 const AC2_ID = 'climate.153931629323181_climate';
 const SENSOR_ID = 'sensor.temp_humid_livingroom_temprature';
 const WINDOW_ID = 'binary_sensor.window_open_sensor_garage';
+const HZ_ID = 'sensor.152832117696006_compressor_frequency';
+const T2_ID = 'sensor.152832117696006_indoor_coil_temperature';
 
 function resetState() {
   for (const timer of Object.values(state.pendingFanTimers)) {
@@ -155,6 +157,19 @@ describe('getEffectiveTemp', () => {
     assert.equal(state.roomState[AC_ID].internal, 27);
   });
 
+  it('holds setpoint immediately when T2 indoor coil temp drops >=8°C during heating', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 3 };
+    state.states[T2_ID] = { state: '47.5' };
+    const initial = getEffectiveTemp(ac, 17, 'heat', '05:00');
+
+    // T2 plunges by 12°C while acTemp hasn't dropped yet
+    state.roomState[AC_ID].lastTick = Date.now() - 5 * 60000;
+    state.states[T2_ID] = { state: '35.5' };
+    assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), initial);
+    assert.equal(state.roomState[AC_ID].modeTag, 'defrost-hold');
+    assert.equal(state.roomState[AC_ID].t2, 47.5);
+  });
+
   it('ignores heat_offset in cool mode', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 2 };
     state.states[SENSOR_ID].state = '25.0';
@@ -215,7 +230,7 @@ describe('getEffectiveFan', () => {
     assert.equal(getEffectiveFan({ entity_id: AC_ID, temp_sensor: '' }, 'auto', 17, 'heat'), 'auto');
   });
 
-  it('picks high/medium/low from room temp delta with hysteresis in heat mode', () => {
+  it('picks high/medium/low from room temp delta with hysteresis and 5-minute hold', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30 };
 
     // 1.0°C below target -> high
@@ -226,9 +241,10 @@ describe('getEffectiveFan', () => {
     // 0.7°C below target -> stays high due to 0.2°C hysteresis
     state.states[SENSOR_ID].state = '16.3';
     getEffectiveTemp(ac, 17, 'heat', '05:00');
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'high');
 
-    // 0.5°C below target -> drops to medium
+    // 0.5°C below target -> drops to medium after hold expires
     state.states[SENSOR_ID].state = '16.5';
     getEffectiveTemp(ac, 17, 'heat', '05:00');
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'medium');
@@ -236,12 +252,58 @@ describe('getEffectiveFan', () => {
     // 0.2°C below target -> stays medium due to 0.2°C hysteresis
     state.states[SENSOR_ID].state = '16.8';
     getEffectiveTemp(ac, 17, 'heat', '05:00');
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'medium');
 
-    // At target -> drops to low
+    // At target -> drops to low after hold expires
     state.states[SENSOR_ID].state = '17.0';
     getEffectiveTemp(ac, 17, 'heat', '05:00');
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'low');
+  });
+
+  it('drives fan speed from compressor frequency with hysteresis and 5-minute hold', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30 };
+    state.states[SENSOR_ID].state = '17.0';
+    getEffectiveTemp(ac, 17, 'heat', '05:00');
+
+    // 60 Hz -> high
+    state.states[HZ_ID] = { state: '60' };
+    assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'high');
+
+    // Drops to 30 Hz within 1 minute -> 5-minute hold keeps it on high
+    state.states[HZ_ID] = { state: '30' };
+    assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'high');
+
+    // After 5 minutes: 50 Hz stays high due to hysteresis (>=45 Hz)
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
+    state.states[HZ_ID] = { state: '50' };
+    assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'high');
+
+    // 30 Hz -> drops to medium
+    state.states[HZ_ID] = { state: '30' };
+    assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'medium');
+
+    // 0 Hz -> bypasses hold and drops immediately to low
+    state.states[HZ_ID] = { state: '0' };
+    assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'low');
+  });
+
+  it('forces high fan on ceiling heat pooling (>=10°C gap) and respects maxFan cap', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30 };
+    state.states[SENSOR_ID].state = '18.0';
+    state.states[AC_ID].attributes.current_temperature = 30.0;
+    getEffectiveTemp(ac, 18, 'heat', '05:00');
+
+    // 12°C ceiling gap -> high when uncapped
+    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'high'), 'high');
+
+    // Capped at medium -> returns medium
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
+    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'medium'), 'medium');
+
+    // Capped at low -> returns low
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
+    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'low'), 'low');
   });
 
   it('works in cool mode based on room temp above target', () => {
@@ -250,6 +312,7 @@ describe('getEffectiveFan', () => {
     getEffectiveTemp(ac, 24, 'cool', '12:00');
     assert.equal(getEffectiveFan(ac, 'auto', 24, 'cool'), 'high');
 
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
     state.states[SENSOR_ID].state = '24.4';
     getEffectiveTemp(ac, 24, 'cool', '12:00');
     assert.equal(getEffectiveFan(ac, 'auto', 24, 'cool'), 'medium');

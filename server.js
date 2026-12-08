@@ -8,25 +8,44 @@ const app = express();
 app.use(express.json());
 app.use(express.static(import.meta.dirname));
 
-// File paths, timing limits, and heating thresholds
-const DATA_FILE = '/data/config.json';
-const AWAY_STATE_FILE = '/data/away-state.json';
-const LOG_DIR = '/data/logs';
-const MINUTE_MS = 60000;
-const HOUR_MS = 3600000;
-const MAX_SENSOR_AGE_HOURS = 2;
-const RATE_LIMIT_MINUTES = 5;
-const HEARTBEAT_MINUTES = 15;
-const OFFLINE_DEBOUNCE_MINUTES = 5;
-const WINDOW_DEBOUNCE_MINUTES = 3;
-const AWAY_PROMPT_REPEAT_MINUTES = 20;
-const AWAY_PROMPT_TAG = 'ac_away_prompt';
-const FAST_WARMUP_DELTA = 0.8;
-const FAST_WARMUP_HYSTERESIS = 0.2;
-const COAST_DELTA = 0.3;
-const FAN_HYSTERESIS = 0.2;
-const DEFROST_DROP_DELTA = 4;
-const token = process.env.SUPERVISOR_TOKEN;
+// File paths & auth
+const DATA_FILE = '/data/config.json';            // Where your saved UI config & schedule are stored
+const AWAY_STATE_FILE = '/data/away-state.json';  // Remembers your "away" choice across restarts
+const LOG_DIR = '/data/logs';                     // Folder for daily log files (kept for 7 days)
+const token = process.env.SUPERVISOR_TOKEN;       // Home Assistant add-on API token (empty in local dev)
+
+// Time units
+const MINUTE_MS = 60000;                          // 1 minute in milliseconds
+const HOUR_MS = 3600000;                          // 1 hour in milliseconds
+
+// Timing & debounce limits
+const MAX_SENSOR_AGE_HOURS = 2;                   // Mark room temp sensor as offline if no update for this many hours
+const RATE_LIMIT_MINUTES = 5;                     // Wait at least this long between 0.5°C setpoint tweaks in cruise mode
+const HEARTBEAT_MINUTES = 15;                     // How often to print a full status summary to the logs
+const OFFLINE_DEBOUNCE_MINUTES = 5;               // Wait this long before alerting that an AC is offline
+const WINDOW_DEBOUNCE_MINUTES = 3;                // Window must stay open this long before turning off ACs
+const AWAY_PROMPT_REPEAT_MINUTES = 20;            // Re-send the "house empty" notification every X minutes until answered
+const AWAY_PROMPT_TAG = 'ac_away_prompt';         // Notification ID so the prompt can be replaced/cleared cleanly
+
+// Temperature control thresholds (°C)
+const FAST_WARMUP_DELTA = 0.8;                    // Blast max_temp (30°C) when room is >= this much below target
+const FAST_WARMUP_HYSTERESIS = 0.2;               // Exit fast-warmup only once room is within (0.8 - 0.2 = 0.6°C) of target
+const COAST_DELTA = 0.3;                          // Drop to min_temp (17°C) once room is >= this much above target
+
+// Auto fan speed thresholds
+const FAN_HYSTERESIS = 0.2;                       // Buffer (°C) before stepping auto fan down on room-temp demand
+const FAN_HOLD_MINUTES = 5;                       // Minimum time to hold a fan speed before changing again (prevents hunting)
+const FAN_HIGH_HZ = 55;                           // Switch auto fan to HIGH when compressor frequency reaches this Hz
+const FAN_HIGH_HZ_RELEASE = 45;                   // Keep HIGH fan until compressor drops below this Hz
+const FAN_MED_HZ = 15;                            // Switch auto fan to MEDIUM when compressor frequency reaches this Hz
+const FAN_MED_HZ_RELEASE = 10;                    // Keep MEDIUM fan until compressor drops below this Hz
+const CEILING_POOL_DELTA = 10;                    // Force HIGH fan if ceiling intake (acTemp) is >= this much warmer than room
+const CEILING_POOL_RELEASE = 8;                   // Release ceiling-pooling HIGH fan once the gap drops below this
+const FAN_RANKS = { low: 0, medium: 1, high: 2 }; // Numeric order used to clamp auto fan to a block's Max Auto Fan
+
+// Defrost detection (°C)
+const DEFROST_DROP_DELTA = 4;                     // Freeze setpoint/fan if AC intake temp (acTemp) suddenly drops by this much
+const T2_DEFROST_DROP_DELTA = 8;                  // Freeze setpoint/fan immediately if indoor coil temp (T2) drops by this much
 
 // Shared state used by the automation and unit tests
 export const state = {
@@ -66,6 +85,18 @@ function rebuildRelevantEntities() {
     ...state.config.acs.map(ac => ac.temp_sensor),
     ...state.config.windows
   ].filter(Boolean));
+}
+
+// Derive base sensor prefix (e.g. sensor.152832117696006) from a climate entity ID
+function getBaseSensorId(acEntityId) {
+  return acEntityId.replace(/^climate\./, 'sensor.').replace(/_climate$/, '');
+}
+
+// Clamp an auto fan speed to the configured max_fan ceiling
+function clampFan(fan, maxFan = 'high') {
+  const maxRank = FAN_RANKS[maxFan] ?? FAN_RANKS.high;
+  const fanRank = FAN_RANKS[fan] ?? FAN_RANKS.low;
+  return fanRank > maxRank ? maxFan : fan;
 }
 
 // Current date string (YYYY-MM-DD) in Home Assistant's timezone
@@ -371,14 +402,24 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     return clampedTarget;
   }
 
+  const base = getBaseSensorId(acConfig.entity_id);
+  const rawT2 = Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
+
   const now = Date.now();
   const prev = state.roomState[acConfig.entity_id];
   const sameBlock = prev?.blockTime === blockTime;
 
-  // Hold setpoint during defrost (explicit hvac_action or sudden >=4°C coil drop while heating)
-  const isCoilDrop = attributes?.hvac_action === 'heating' && prev?.modeTag !== 'coast' && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
-  if (targetMode === 'heat' && sameBlock && (attributes?.hvac_action === 'defrosting' || isCoilDrop)) {
-    state.roomState[acConfig.entity_id] = { ...prev, rawRoom, rawInternal, lastTick: now, modeTag: 'defrost-hold' };
+  // Hold setpoint during defrost (explicit hvac_action, >=4°C intake drop, or >=8°C T2 coil drop while heating)
+  const isCoilDrop = prev?.modeTag !== 'coast' && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
+  const isT2Drop = prev?.modeTag !== 'coast' && !Number.isNaN(rawT2) && typeof prev?.t2 === 'number' && rawT2 <= prev.t2 - T2_DEFROST_DROP_DELTA;
+  if (targetMode === 'heat' && sameBlock && (attributes?.hvac_action === 'defrosting' || isCoilDrop || isT2Drop)) {
+    state.roomState[acConfig.entity_id] = {
+      ...prev,
+      rawRoom,
+      rawInternal,
+      lastTick: now,
+      modeTag: 'defrost-hold'
+    };
     return prev.setpoint;
   }
 
@@ -442,13 +483,15 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     blockTime,
     lastTick: now,
     lastChange,
-    modeTag
+    modeTag,
+    t2: Number.isNaN(rawT2) ? prev?.t2 : rawT2,
+    fanChangedAt: sameBlock ? prev?.fanChangedAt : 0
   };
   return nextSetpoint;
 }
 
-// Compute low/medium/high fan speed from real room temp delta when schedule fan is 'auto'
-export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, useSensor = true) {
+// Compute low/medium/high fan speed from compressor frequency, ceiling pooling, and room demand
+export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, useSensor = true, maxFan = 'high') {
   if (targetFan !== 'auto' || !acConfig.temp_sensor || !useSensor || !['heat', 'cool'].includes(targetMode)) {
     return targetFan;
   }
@@ -461,24 +504,51 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
 
   const prevFan = rs?.fan;
   if (rs?.modeTag === 'defrost-hold' && prevFan) {
-    return prevFan;
+    return clampFan(prevFan, maxFan);
   }
+
+  const base = getBaseSensorId(acConfig.entity_id);
+  const hz = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
+  const rawInternal = rs?.rawInternal ?? Number.parseFloat(state.states[acConfig.entity_id]?.attributes?.current_temperature);
+  const hvacAction = state.states[acConfig.entity_id]?.attributes?.hvac_action;
+  const isIdle = rs?.modeTag === 'coast' || hvacAction === 'idle' || (!Number.isNaN(hz) && hz === 0);
 
   const demand = targetMode === 'heat' ? targetTemp - rawRoom : rawRoom - targetTemp;
+  const ceilingGap = targetMode === 'heat' && !Number.isNaN(rawInternal) ? rawInternal - rawRoom : 0;
+
   let fan;
-  if (demand >= FAST_WARMUP_DELTA) {
-    fan = 'high';
-  } else if (prevFan === 'high' && demand >= FAST_WARMUP_DELTA - FAN_HYSTERESIS) {
-    fan = 'high';
-  } else if (demand >= COAST_DELTA) {
-    fan = 'medium';
-  } else if (prevFan === 'medium' && demand >= COAST_DELTA - FAN_HYSTERESIS) {
-    fan = 'medium';
-  } else {
+  if (isIdle) {
     fan = 'low';
+  } else {
+    const highByDemand = demand >= FAST_WARMUP_DELTA || (prevFan === 'high' && demand >= FAST_WARMUP_DELTA - FAN_HYSTERESIS);
+    const highByHz = !Number.isNaN(hz) && (hz >= FAN_HIGH_HZ || (prevFan === 'high' && hz >= FAN_HIGH_HZ_RELEASE));
+    const highByCeiling = ceilingGap >= CEILING_POOL_DELTA || (prevFan === 'high' && ceilingGap >= CEILING_POOL_RELEASE);
+
+    const medByDemand = demand >= COAST_DELTA || (prevFan === 'medium' && demand >= COAST_DELTA - FAN_HYSTERESIS);
+    const medByHz = !Number.isNaN(hz) && (hz >= FAN_MED_HZ || (prevFan === 'medium' && hz >= FAN_MED_HZ_RELEASE));
+
+    if (highByDemand || highByHz || highByCeiling) {
+      fan = 'high';
+    } else if (medByDemand || medByHz) {
+      fan = 'medium';
+    } else {
+      fan = 'low';
+    }
   }
 
+  // Enforce a 5-minute hold between fan changes (bypassed for fast-warmup or idle/coast)
+  const now = Date.now();
+  const bypassHold = isIdle || rs?.modeTag === 'fast-warmup';
+  if (prevFan && fan !== prevFan && !bypassHold && rs?.fanChangedAt && (now - rs.fanChangedAt) < FAN_HOLD_MINUTES * MINUTE_MS) {
+    fan = prevFan;
+  }
+
+  fan = clampFan(fan, maxFan);
+
   if (rs) {
+    if (fan !== prevFan) {
+      rs.fanChangedAt = now;
+    }
     rs.fan = fan;
   }
   return fan;
@@ -656,17 +726,23 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   }
 
   const targetTemp = Number.parseFloat(target.temp);
+  const maxFan = target.max_fan || 'high';
   const effectiveTemp = getEffectiveTemp(ac, targetTemp, target.mode, target.time, !sensorError);
-  const effectiveFan = getEffectiveFan(ac, target.fan, targetTemp, target.mode, !sensorError);
+  const effectiveFan = getEffectiveFan(ac, target.fan, targetTemp, target.mode, !sensorError, maxFan);
   const rs = state.roomState[ac.entity_id];
+  const base = getBaseSensorId(ac.entity_id);
+  const hzVal = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
+  const t2Val = Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
+  const hzInfo = Number.isNaN(hzVal) ? '' : ` hz=${hzVal}`;
+  const t2Info = Number.isNaN(t2Val) ? '' : ` t2=${t2Val}°C`;
   const energyInfo = getEnergyInfo(ac.entity_id, now);
   const actionInfo = s.attributes.hvac_action ? ` action=${s.attributes.hvac_action}` : '';
   const sensorInfo = (rs
     ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
-    : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + actionInfo + energyInfo;
+    : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + hzInfo + t2Info + actionInfo + energyInfo;
 
   const targetLed = target.led !== false;
-  const scheduleKey = `${target.time}|${target.mode}|${target.temp}|${target.fan}|${targetLed}`;
+  const scheduleKey = `${target.time}|${target.mode}|${target.temp}|${target.fan}|${maxFan}|${targetLed}`;
 
   // Turn AC on or switch mode immediately if it doesn't match the schedule
   if (s.state !== target.mode) {

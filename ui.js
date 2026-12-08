@@ -246,6 +246,13 @@ class ConfigPage extends LitElement {
     };
   }
 
+  hasTempSensor(acValue) {
+    if (acValue === 'all') {
+      return this.config.acs.some(ac => ac.entity_id && ac.temp_sensor);
+    }
+    return Boolean(this.config.acs.find(ac => ac.entity_id === acValue)?.temp_sensor);
+  }
+
   async loadConfig() {
     const configResponse = await fetch('api/config');
     this.config = await configResponse.json();
@@ -293,7 +300,7 @@ class ConfigPage extends LitElement {
   }
 
   addBlock() {
-    this.config.schedule = [...this.config.schedule, { time: '07:00', ac: 'all', temp: 22, mode: 'heat', fan: 'auto', led: true }];
+    this.config.schedule = [...this.config.schedule, { time: '07:00', ac: 'all', temp: 22, mode: 'heat', fan: 'auto', max_fan: 'high', led: true }];
     this.requestUpdate();
   }
 
@@ -627,6 +634,16 @@ class ConfigPage extends LitElement {
                     <option value="quiet">Quiet</option>
                   </select>
                 </div>
+                ${block.fan === 'auto' && this.hasTempSensor(block.ac) ? html`
+                  <div class="field">
+                    <label for="blockMaxFan-${i}" class="field-label">Max Auto Fan</label>
+                    <select id="blockMaxFan-${i}" .value="${block.max_fan || 'high'}" @change="${e => this.updateBlock(i, 'max_fan', e.target.value)}">
+                      <option value="high" ?selected="${(block.max_fan || 'high') === 'high'}">High</option>
+                      <option value="medium" ?selected="${block.max_fan === 'medium'}">Medium</option>
+                      <option value="low" ?selected="${block.max_fan === 'low'}">Low</option>
+                    </select>
+                  </div>
+                ` : ''}
                 <label class="checkbox-field" title="Toggle AC Display LED">
                   <input
                     type="checkbox"
