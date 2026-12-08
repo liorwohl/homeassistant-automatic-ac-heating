@@ -676,7 +676,7 @@ class ConfigPage extends LitElement {
                     >
                       ${block.mode === 'off'
                         ? 'OFF'
-                        : html`<span>${block.temp}°</span><span class="fan">${block.fan}</span>`}
+                        : html`<span>${block.temp}°</span><span class="fan">${block.fan}${block.fan === 'auto' && block.max_fan && block.max_fan !== 'high' ? ` (${block.max_fan})` : ''}</span>`}
                     </div>
                   `)}
                 </div>
