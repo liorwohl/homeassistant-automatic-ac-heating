@@ -415,9 +415,11 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const prev = state.roomState[acConfig.entity_id];
   const sameBlock = prev?.blockTime === blockTime;
 
-  // Hold setpoint during defrost (explicit hvac_action, >=4°C intake drop, or >=8°C T2 coil drop while heating)
-  const isCoilDrop = prev?.modeTag !== 'coast' && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
-  const isT2Drop = prev?.modeTag !== 'coast' && !Number.isNaN(rawT2) && typeof prev?.t2 === 'number' && rawT2 <= prev.t2 - T2_DEFROST_DROP_DELTA;
+  // Hold setpoint during defrost (explicit hvac_action, T2 < 15°C, or >=4°C intake / >=8°C T2 drop while compressor is running)
+  const hz = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
+  const compressorOff = !Number.isNaN(hz) && hz === 0;
+  const isCoilDrop = !compressorOff && prev?.modeTag !== 'coast' && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
+  const isT2Drop = prev?.modeTag !== 'coast' && !Number.isNaN(rawT2) && (rawT2 < 15 || (!compressorOff && typeof prev?.t2 === 'number' && rawT2 <= prev.t2 - T2_DEFROST_DROP_DELTA));
   if (targetMode === 'heat' && sameBlock && (attributes?.hvac_action === 'defrosting' || isCoilDrop || isT2Drop)) {
     state.roomState[acConfig.entity_id] = {
       ...prev,
@@ -542,9 +544,9 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
     }
   }
 
-  // Enforce a 5-minute hold between fan changes (bypassed for fast-warmup or idle/coast)
+  // Enforce a 5-minute hold between fan changes (bypassed for fast-warmup or coast)
   const now = Date.now();
-  const bypassHold = isIdle || rs?.modeTag === 'fast-warmup';
+  const bypassHold = rs?.modeTag === 'coast' || rs?.modeTag === 'fast-warmup';
   if (prevFan && fan !== prevFan && !bypassHold && rs?.fanChangedAt && (now - rs.fanChangedAt) < FAN_HOLD_MINUTES * MINUTE_MS) {
     fan = prevFan;
   }
