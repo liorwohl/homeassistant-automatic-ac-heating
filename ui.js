@@ -1,5 +1,7 @@
 import { LitElement, html, css } from 'lit';
 
+const ALL_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
 class ConfigPage extends LitElement {
   static styles = css`
     :host {
@@ -122,6 +124,19 @@ class ConfigPage extends LitElement {
     .checkbox-field {
       cursor: pointer;
       gap: 0.4rem;
+    }
+
+    .checkboxes-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.15rem 0.5rem;
+      label {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.2rem;
+        font-size: 0.8rem;
+        cursor: pointer;
+      }
     }
 
     .field {
@@ -300,7 +315,7 @@ class ConfigPage extends LitElement {
   }
 
   addBlock() {
-    this.config.schedule = [...this.config.schedule, { time: '07:00', ac: 'all', temp: 22, mode: 'heat', fan: 'auto', max_fan: 'high', led: true }];
+    this.config.schedule = [...this.config.schedule, { time: '07:00', ac: 'all', temp: 22, mode: 'heat', fan: 'auto', max_fan: 'high', days: [...ALL_DAYS], led: true }];
     this.requestUpdate();
   }
 
@@ -311,6 +326,15 @@ class ConfigPage extends LitElement {
 
   updateBlock(index, field, value) {
     this.config.schedule[index][field] = field === 'temp' ? parseFloat(value) : value;
+    this.requestUpdate();
+  }
+
+  toggleBlockDay(index, day, checked) {
+    const block = this.config.schedule[index];
+    const current = block.days ?? [...ALL_DAYS];
+    block.days = checked
+      ? ALL_DAYS.filter(d => current.includes(d) || d === day)
+      : current.filter(d => d !== day);
     this.requestUpdate();
   }
 
@@ -345,11 +369,11 @@ class ConfigPage extends LitElement {
     this.requestUpdate();
   }
 
-  buildSegments(blocks) {
+  buildSegments(blocks, prevBlock) {
     const segs = [];
     const firstStart = this.toMins(blocks[0].time);
-    if (firstStart > 0) {
-      segs.push({ block: blocks[blocks.length - 1], start: 0, end: firstStart, labelTime: '' });
+    if (firstStart > 0 && prevBlock) {
+      segs.push({ block: prevBlock, start: 0, end: firstStart, labelTime: '' });
     }
     blocks.forEach((block, i) => {
       const start = this.toMins(block.time);
@@ -368,17 +392,48 @@ class ConfigPage extends LitElement {
       ...specificIds.map(id => ({ id, name: climates.find(e => e.entity_id === id)?.attributes?.friendly_name || selectedAcs.find(ac => ac.entity_id === id)?.entity_id || id }))
     ];
 
-    return targets
-      .map(({ id, name }) => {
-        const blocks = [...new Map(
-          this.config.schedule
-            .filter(b => b.time && (b.ac === 'all' || b.ac === id))
-            .sort((a, b) => a.time.localeCompare(b.time) || (a.ac === 'all' ? -1 : 1))
-            .map(b => [b.time, b])
-        ).values()];
-        return blocks.length ? { name, segs: this.buildSegments(blocks) } : null;
-      })
-      .filter(Boolean);
+    const hasDay = (b, day) => !b.days || b.days.includes(day);
+    const specificity = b => (b.ac !== 'all' ? 2 : 0) + (b.days && b.days.length < 7 ? 1 : 0);
+    const getDayBlocks = (id, day) => [...new Map(
+      this.config.schedule
+        .filter(b => b.time && (b.ac === 'all' || b.ac === id) && hasDay(b, day))
+        .sort((a, b) => a.time.localeCompare(b.time) || (specificity(a) - specificity(b)))
+        .map(b => [b.time, b])
+    ).values()];
+
+    const blockSig = b => b && [b.mode, b.temp, b.fan, b.max_fan || 'high'];
+    const allKeys = {};
+    const rows = [];
+
+    for (const { id, name } of targets) {
+      const dayBlocks = ALL_DAYS.map(day => getDayBlocks(id, day));
+      const groups = new Map();
+
+      ALL_DAYS.forEach((day, i) => {
+        const blocks = dayBlocks[i];
+        if (!blocks.length) { return; }
+
+        let prevBlock = null;
+        for (let offset = 1; offset <= 7; offset++) {
+          const prev = dayBlocks[(i - offset + 7) % 7];
+          if (prev.length) { prevBlock = prev.at(-1); break; }
+        }
+
+        const carry = this.toMins(blocks[0].time) > 0 ? blockSig(prevBlock) : null;
+        const key = JSON.stringify([carry, ...blocks.map(b => [b.time, ...blockSig(b)])]);
+        if (id === 'all') { allKeys[day] = key; }
+        else if (key === allKeys[day]) { return; }
+        if (!groups.has(key)) { groups.set(key, { days: [], blocks, prevBlock }); }
+        groups.get(key).days.push(day);
+      });
+
+      const sorted = [...groups.values()].sort((a, b) => b.days.length - a.days.length);
+      for (const { days, blocks, prevBlock } of sorted) {
+        const label = days.length === 7 ? name : `${name} (${days.join(', ')})`;
+        rows.push({ name: label, segs: this.buildSegments(blocks, prevBlock) });
+      }
+    }
+    return rows;
   }
 
   render() {
@@ -644,6 +699,20 @@ class ConfigPage extends LitElement {
                     </select>
                   </div>
                 ` : ''}
+                <div class="field">
+                  <span class="field-label">Days</span>
+                  <div class="checkboxes-group">
+                    ${ALL_DAYS.map(day => html`
+                      <label>
+                        <input
+                          type="checkbox"
+                          .checked="${!block.days || block.days.includes(day)}"
+                          @change="${e => this.toggleBlockDay(i, day, e.target.checked)}"
+                        > ${day}
+                      </label>
+                    `)}
+                  </div>
+                </div>
                 <label class="checkbox-field" title="Toggle AC Display LED">
                   <input
                     type="checkbox"

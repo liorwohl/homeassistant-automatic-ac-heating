@@ -357,6 +357,24 @@ describe('getTargetBlock', () => {
     assert.equal(block.time, '23:00');
     assert.equal(block.mode, 'off');
   });
+
+  it('applies day-specific blocks only on matching days and overrides all-days at the same time', () => {
+    state.config.schedule.push(
+      { time: '09:30', ac: 'all', temp: 19, mode: 'heat', fan: 'auto', days: ['Sat', 'Sun'] }
+    );
+    assert.equal(getTargetBlock(AC2_ID, '09:30', 'Mon').temp, 21);
+    assert.equal(getTargetBlock(AC2_ID, '09:30', 'Sat').temp, 19);
+  });
+
+  it('wraps around midnight to yesterday’s last matching block', () => {
+    state.config.schedule = [
+      { time: '08:00', ac: 'all', temp: 20, mode: 'heat', fan: 'auto', days: ['Sat'] },
+      { time: '22:00', ac: 'all', temp: 16, mode: 'heat', fan: 'low', days: ['Fri'] }
+    ];
+    const block = getTargetBlock(AC_ID, '03:00', 'Sat');
+    assert.equal(block.time, '22:00');
+    assert.equal(block.temp, 16);
+  });
 });
 
 describe('getSensorError', () => {

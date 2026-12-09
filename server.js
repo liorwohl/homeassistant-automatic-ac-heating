@@ -17,6 +17,7 @@ const token = process.env.SUPERVISOR_TOKEN;       // Home Assistant add-on API t
 // Time units
 const MINUTE_MS = 60000;                          // 1 minute in milliseconds
 const HOUR_MS = 3600000;                          // 1 hour in milliseconds
+const ALL_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 // Timing & debounce limits
 const MAX_SENSOR_AGE_HOURS = 2;                   // Mark room temp sensor as offline if no update for this many hours
@@ -112,6 +113,11 @@ function getLocalTimeStr() {
     minute: '2-digit',
     hourCycle: 'h23'
   });
+}
+
+// Current short weekday string (Mon..Sun) in Home Assistant's timezone
+function getLocalDayStr() {
+  return new Date().toLocaleDateString('en-US', { timeZone: haTimeZone, weekday: 'short' });
 }
 
 // Delete log files older than 7 days
@@ -554,23 +560,33 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   return fan;
 }
 
-// Find the active schedule block for an AC at the given HH:MM time (specific AC beats 'all')
-export function getTargetBlock(acEntityId, timeStr) {
-  const matching = state.config.schedule.filter(block => block.ac === 'all' || block.ac === acEntityId);
-  if (!matching.length) {
+// Find the active schedule block for an AC at the given HH:MM and weekday (specific AC & specific days beat 'all')
+export function getTargetBlock(acEntityId, timeStr, dayStr = getLocalDayStr()) {
+  const acBlocks = state.config.schedule.filter(block => block.ac === 'all' || block.ac === acEntityId);
+  if (!acBlocks.length) {
     return null;
   }
 
-  const isSpecific = block => (block.ac !== 'all' ? 1 : 0);
-  matching.sort((a, b) => a.time.localeCompare(b.time) || (isSpecific(a) - isSpecific(b)));
+  const hasDay = (block, day) => !block.days || block.days.includes(day);
+  const specificity = block => (block.ac !== 'all' ? 2 : 0) + (block.days && block.days.length < 7 ? 1 : 0);
+  const sortBlocks = list => list.sort((a, b) => a.time.localeCompare(b.time) || (specificity(a) - specificity(b)));
 
-  let target = matching.at(-1);
-  for (const block of matching) {
-    if (block.time <= timeStr) {
-      target = block;
+  // Check today's blocks up to timeStr
+  const todayMatches = sortBlocks(acBlocks.filter(b => hasDay(b, dayStr) && b.time <= timeStr));
+  if (todayMatches.length) {
+    return todayMatches.at(-1);
+  }
+
+  // Before today's first block: wrap back to the most recent previous day that has blocks
+  const startIdx = ALL_DAYS.indexOf(dayStr);
+  for (let offset = 1; offset <= 7; offset++) {
+    const prevDay = ALL_DAYS[(startIdx - offset + 7) % 7];
+    const prevMatches = sortBlocks(acBlocks.filter(b => hasDay(b, prevDay)));
+    if (prevMatches.length) {
+      return prevMatches.at(-1);
     }
   }
-  return target;
+  return null;
 }
 
 // Shut down active ACs and notify with the given reason
@@ -844,7 +860,11 @@ function dispatchActions(ws, actions, timeStr) {
     // Notify on any schedule or mode transition (skipping silent dynamic temp tweaks)
     if (actions.notify.length > 0) {
       const summary = actions.notify
-        .map(({ entity_id, target }) => `${state.states[entity_id]?.attributes?.friendly_name || entity_id}: ${target.mode.toUpperCase()} ${target.temp}°C`)
+        .map(({ entity_id, target }) => {
+          const name = state.states[entity_id]?.attributes?.friendly_name || entity_id;
+          const maxFan = target.fan === 'auto' && target.max_fan && target.max_fan !== 'high' ? ` (max: ${target.max_fan})` : '';
+          return `${name}: ${target.mode.toUpperCase()} ${target.temp}°C | Fan: ${target.fan}${maxFan}`;
+        })
         .join(', ');
       callService(ws, 'notify', 'notify', null, {
         title: `🌡️ AC Schedule Enforced (${timeStr})`,
