@@ -609,7 +609,7 @@ class ConfigPage extends LitElement {
                   </div>
                   <div class="field">
                     <label for="acHighHz-${i}" class="field-label">High Fan Hz</label>
-                    <p class="hint">Skipped if no Hz is reported by your entity; otherwise switches to high fan at this speed (default 40).</p>
+                    <p class="hint">Switches to high fan at this compressor frequency (default 40 Hz). Skipped if fan is not set to auto or no Hz is reported by your entity.</p>
                     <input
                       id="acHighHz-${i}"
                       type="number"
@@ -622,7 +622,7 @@ class ConfigPage extends LitElement {
                   </div>
                   <div class="field">
                     <label for="acOverheat-${i}" class="field-label">Coil Overheat Guard (°C)</label>
-                    <p class="hint">Optional; skipped if no coil reading is reported by your entity, otherwise forces high fan above this value.</p>
+                    <p class="hint">Optional; forces high fan above this coil temperature. Skipped if fan is not set to auto or no coil reading is reported by your entity.</p>
                     <input
                       id="acOverheat-${i}"
                       type="number"
