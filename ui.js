@@ -89,8 +89,8 @@ class ConfigPage extends LitElement {
 
     .hint {
       color: var(--text-muted);
-      font-size: 0.85rem;
-      margin: 0 0 0.5rem 0;
+      font-size: 0.75rem;
+      margin: 0 0 0.2rem 0;
     }
 
     .form-group {
@@ -516,12 +516,13 @@ class ConfigPage extends LitElement {
 
         <div class="form-group">
           <h3>Climate Entities (ACs)</h3>
-          <p class="hint">Optional: pair each AC with an external room temperature sensor. Built-in AC sensors read the unit's own airflow near the ceiling instead of the real room temperature. So when pairing with sensor, the app server will calculate the difference and dynamically shifts the AC's setpoint to hold your actual room target temperature by the external sensor.<br /><b>Min/Max Temp (°C):</b> setpoint limits for the AC (pre-filled from the AC entity). <b>Heat Offset (°C):</b> shifts the setpoint in heat mode (e.g. -2 helps the AC slow down once target is reached). <b>Temperature Multiplier:</b> multiplies the room vs. target difference so the AC reacts faster (e.g. 3).</p>
+          <p class="hint">Add your climate entities and optionally pair a room sensor for smarter temperature and fan control.</p>
           <div class="box-grid">
             ${this.config.acs.map((ac, i) => html`
               <div class="item-box">
                 <div class="field">
                   <label for="acEntity-${i}" class="field-label">AC Entity</label>
+                  <p class="hint">Climate entity to control.</p>
                   <select id="acEntity-${i}" .value="${ac.entity_id || ''}" @change="${e => this.updateAc(i, 'entity_id', e.target.value)}">
                     <option value="">-- Select AC --</option>
                     ${climates.map(e => html`
@@ -533,6 +534,7 @@ class ConfigPage extends LitElement {
                 </div>
                 <div class="field">
                   <label for="acSensor-${i}" class="field-label">Room Temperature Sensor</label>
+                  <p class="hint">Optional room sensor; otherwise uses the AC's own reading.</p>
                   <select id="acSensor-${i}" .value="${ac.temp_sensor || ''}" @change="${e => this.updateAc(i, 'temp_sensor', e.target.value)}">
                     <option value="">-- No External Sensor --</option>
                     ${tempSensors.map(e => html`
@@ -545,6 +547,7 @@ class ConfigPage extends LitElement {
                 ${ac.temp_sensor ? html`
                   <div class="field">
                     <label for="acMinTemp-${i}" class="field-label">Min Temp (°C)</label>
+                    <p class="hint">Lowest target the app can set on the AC.</p>
                     <input
                       id="acMinTemp-${i}"
                       type="number"
@@ -556,6 +559,7 @@ class ConfigPage extends LitElement {
                   </div>
                   <div class="field">
                     <label for="acMaxTemp-${i}" class="field-label">Max Temp (°C)</label>
+                    <p class="hint">Highest target the app can set on the AC.</p>
                     <input
                       id="acMaxTemp-${i}"
                       type="number"
@@ -567,25 +571,66 @@ class ConfigPage extends LitElement {
                   </div>
                   <div class="field">
                     <label for="acOffset-${i}" class="field-label">Heat Offset (°C)</label>
+                    <p class="hint">Shifts the AC target relative to its own reading in heat mode.</p>
                     <input
                       id="acOffset-${i}"
                       type="number"
                       step="0.5"
-                      placeholder="e.g. -2"
+                      placeholder="e.g. -3"
                       .value="${ac.heat_offset ?? ''}"
                       @change="${e => this.updateAc(i, 'heat_offset', e.target.value)}"
                     >
                   </div>
                   <div class="field">
                     <label for="acMult-${i}" class="field-label">Temperature Multiplier</label>
+                    <p class="hint">How strongly the gap to your target temperature pushes the AC target (default 1).</p>
                     <input
                       id="acMult-${i}"
                       type="number"
                       step="0.5"
                       min="1"
-                      placeholder="e.g. 3"
+                      placeholder="e.g. 5"
                       .value="${ac.temp_multiplier ?? ''}"
                       @change="${e => this.updateAc(i, 'temp_multiplier', e.target.value)}"
+                    >
+                  </div>
+                  <div class="field">
+                    <label for="acCeilingDelta-${i}" class="field-label">Ceiling Pool Δ (°C)</label>
+                    <p class="hint">How much warmer the AC reading is than the room before forcing high fan (default 8°C).</p>
+                    <input
+                      id="acCeilingDelta-${i}"
+                      type="number"
+                      step="0.5"
+                      min="1"
+                      placeholder="8"
+                      .value="${ac.ceiling_pool_delta ?? ''}"
+                      @change="${e => this.updateAc(i, 'ceiling_pool_delta', e.target.value)}"
+                    >
+                  </div>
+                  <div class="field">
+                    <label for="acHighHz-${i}" class="field-label">High Fan Hz</label>
+                    <p class="hint">Skipped if no Hz is reported by your entity; otherwise switches to high fan at this speed (default 40).</p>
+                    <input
+                      id="acHighHz-${i}"
+                      type="number"
+                      step="1"
+                      min="15"
+                      placeholder="40"
+                      .value="${ac.fan_high_hz ?? ''}"
+                      @change="${e => this.updateAc(i, 'fan_high_hz', e.target.value)}"
+                    >
+                  </div>
+                  <div class="field">
+                    <label for="acOverheat-${i}" class="field-label">Coil Overheat Guard (°C)</label>
+                    <p class="hint">Optional; skipped if no coil reading is reported by your entity, otherwise forces high fan above this value.</p>
+                    <input
+                      id="acOverheat-${i}"
+                      type="number"
+                      step="1"
+                      min="25"
+                      placeholder="optional (e.g. 46)"
+                      .value="${ac.coil_overheat_temp ?? ''}"
+                      @change="${e => this.updateAc(i, 'coil_overheat_temp', e.target.value)}"
                     >
                   </div>
                 ` : ''}

@@ -17,6 +17,7 @@ function resetState() {
     clearTimeout(timer);
   }
   state.pendingFanTimers = {};
+  state.lastCmds = {};
   state.roomState = {};
   state.energyState = {};
   state.lastScheduleKeys = {};
@@ -266,21 +267,21 @@ describe('getEffectiveFan', () => {
     state.states[SENSOR_ID].state = '17.0';
     getEffectiveTemp(ac, 17, 'heat', '05:00');
 
-    // 60 Hz -> high
-    state.states[HZ_ID] = { state: '60' };
+    // 45 Hz -> high (default 40 Hz)
+    state.states[HZ_ID] = { state: '45' };
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'high');
 
-    // Drops to 30 Hz within 1 minute -> 5-minute hold keeps it on high
-    state.states[HZ_ID] = { state: '30' };
+    // Drops to 25 Hz within 1 minute -> 5-minute hold keeps it on high
+    state.states[HZ_ID] = { state: '25' };
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'high');
 
-    // After 5 minutes: 50 Hz stays high due to hysteresis (>=45 Hz)
+    // After 5 minutes: 35 Hz stays high due to hysteresis (>=30 Hz)
     state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
-    state.states[HZ_ID] = { state: '50' };
+    state.states[HZ_ID] = { state: '35' };
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'high');
 
-    // 30 Hz -> drops to medium
-    state.states[HZ_ID] = { state: '30' };
+    // 25 Hz -> drops to medium
+    state.states[HZ_ID] = { state: '25' };
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'medium');
 
     // 0 Hz -> bypasses hold and drops immediately to low
@@ -288,22 +289,38 @@ describe('getEffectiveFan', () => {
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'low');
   });
 
-  it('forces high fan on ceiling heat pooling (>=10°C gap) and respects maxFan cap', () => {
+  it('forces high fan on ceiling heat pooling (>=8°C gap when heating & below target) and respects maxFan cap', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30 };
     state.states[SENSOR_ID].state = '18.0';
-    state.states[AC_ID].attributes.current_temperature = 30.0;
-    getEffectiveTemp(ac, 18, 'heat', '05:00');
+    state.states[AC_ID].attributes.current_temperature = 26.5;
+    getEffectiveTemp(ac, 18.5, 'heat', '05:00');
 
-    // 12°C ceiling gap -> high when uncapped
-    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'high'), 'high');
+    // 8.5°C ceiling gap -> high when uncapped
+    assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat', true, 'high'), 'high');
 
     // Capped at medium -> returns medium
     state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
-    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'medium'), 'medium');
+    assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat', true, 'medium'), 'medium');
 
     // Capped at low -> returns low
     state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
-    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'low'), 'low');
+    assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat', true, 'low'), 'low');
+  });
+
+  it('supports per-AC UI overrides and ignores missing hz/t2 sensors', () => {
+    const ac = {
+      entity_id: AC_ID,
+      temp_sensor: SENSOR_ID,
+      min_temp: 17,
+      max_temp: 30,
+      ceiling_pool_delta: 6,
+      fan_high_hz: 50,
+      coil_overheat_temp: 46
+    };
+    state.states[SENSOR_ID].state = '18.0';
+    state.states[AC_ID].attributes.current_temperature = 24.0;
+    getEffectiveTemp(ac, 18.5, 'heat', '05:00');
+    assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat', true, 'high'), 'high');
   });
 
   it('works in cool mode based on room temp above target', () => {
