@@ -397,7 +397,7 @@ export function getSensorError(sensorId) {
   return `${name} (state: ${sensor?.state || 'missing'}, last update: ${lastUpdated}, ${hoursAgo}h ago)`;
 }
 
-// Calculate the AC setpoint from the room sensor (fast-warmup, coast, cruise, fan-cap-hold, or defrost hold)
+// Calculate the AC setpoint from the room sensor (fast-warmup, coast, cruise, coil-hold, or defrost hold)
 export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true, targetFan = 'auto', maxFan = 'high') {
   if (!acConfig.temp_sensor) {
     return targetTemp;
@@ -491,20 +491,21 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     }
   }
 
-  // Block upward setpoint steps (and fast-warmup) when auto fan is capped and coil/ceiling is already saturated
+  // Block upward setpoint steps when coil/ceiling is saturated (also blocks fast-warmup when auto fan is capped)
   const fanCapped = targetFan === 'auto' && (FAN_RANKS[maxFan] ?? FAN_RANKS.high) < FAN_RANKS.high;
-  if (targetMode === 'heat' && sameBlock && fanCapped && modeTag !== 'coast') {
+  if (targetMode === 'heat' && sameBlock && modeTag !== 'coast') {
     const overheatCfg = Number.parseFloat(acConfig.coil_overheat_temp);
     const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
     const ceilingOn = Number.isNaN(poolDeltaCfg) ? DEFAULT_CEILING_POOL_DELTA : poolDeltaCfg;
     const isSaturated = !Number.isNaN(overheatCfg) && !Number.isNaN(rawT2)
-      ? (prev.modeTag === 'fan-cap-hold' ? rawT2 >= overheatCfg - 4 : rawT2 >= overheatCfg)
-      : (prev.modeTag === 'fan-cap-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn);
+      ? (prev.modeTag === 'coil-hold' ? rawT2 >= overheatCfg - 4 : rawT2 >= overheatCfg)
+      : (prev.modeTag === 'coil-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn);
 
-    if (isSaturated && (modeTag === 'fast-warmup' || nextSetpoint >= prev.setpoint)) {
+    const blockStep = modeTag === 'fast-warmup' ? fanCapped : nextSetpoint >= prev.setpoint;
+    if (isSaturated && blockStep) {
       nextSetpoint = prev.setpoint;
       lastChange = prev.lastChange;
-      modeTag = 'fan-cap-hold';
+      modeTag = 'coil-hold';
     }
   }
 
