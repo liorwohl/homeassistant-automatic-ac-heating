@@ -219,6 +219,41 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '09:30'), 17);
     assert.equal(state.roomState[AC_ID], undefined);
   });
+
+  it('holds setpoint (blocks upward steps and fast-warmup) when auto fan is capped and coil is saturated', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 5, coil_overheat_temp: 46 };
+    state.states[SENSOR_ID].state = '17.8';
+    state.states[AC_ID].attributes.current_temperature = 25;
+    state.states[T2_ID] = { state: '42' };
+    const initial = getEffectiveTemp(ac, 18, 'heat', '23:15', true, 'auto', 'medium');
+
+    // Room drops into fast-warmup range while T2 hits 47°C with medium fan cap -> must hold initial setpoint
+    state.roomState[AC_ID].lastTick = Date.now() - 10 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 10 * 60000;
+    state.states[SENSOR_ID].state = '17.0';
+    state.states[T2_ID] = { state: '47' };
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '23:15', true, 'auto', 'medium'), initial);
+    assert.equal(state.roomState[AC_ID].modeTag, 'fan-cap-hold');
+
+    // Releases once maxFan is uncapped (e.g. 07:00 high) -> allows fast-warmup to 30°C
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '23:15', true, 'auto', 'high'), 30);
+    assert.equal(state.roomState[AC_ID].modeTag, 'fast-warmup');
+  });
+
+  it('falls back to ceiling_pool_delta for fan-cap-hold when no T2 sensor is reported', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 5, ceiling_pool_delta: 8 };
+    state.states[SENSOR_ID].state = '17.8';
+    state.states[AC_ID].attributes.current_temperature = 24;
+    const initial = getEffectiveTemp(ac, 18, 'heat', '23:15', true, 'auto', 'medium');
+
+    // Ceiling gap reaches 9°C (26.5 vs 17.5) with medium cap -> holds setpoint instead of stepping up
+    state.roomState[AC_ID].lastTick = Date.now() - 10 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 10 * 60000;
+    state.states[SENSOR_ID].state = '17.5';
+    state.states[AC_ID].attributes.current_temperature = 26.5;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '23:15', true, 'auto', 'medium'), initial);
+    assert.equal(state.roomState[AC_ID].modeTag, 'fan-cap-hold');
+  });
 });
 
 describe('getEffectiveFan', () => {
