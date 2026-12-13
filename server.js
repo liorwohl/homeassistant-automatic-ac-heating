@@ -397,8 +397,8 @@ export function getSensorError(sensorId) {
   return `${name} (state: ${sensor?.state || 'missing'}, last update: ${lastUpdated}, ${hoursAgo}h ago)`;
 }
 
-// Calculate the AC setpoint from the room sensor (fast-warmup, coast, cruise, or defrost hold)
-export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true) {
+// Calculate the AC setpoint from the room sensor (fast-warmup, coast, cruise, fan-cap-hold, or defrost hold)
+export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true, targetFan = 'auto', maxFan = 'high') {
   if (!acConfig.temp_sensor) {
     return targetTemp;
   }
@@ -488,6 +488,23 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
         nextSetpoint = Number((Math.round((prev.setpoint + delta) / step) * step).toFixed(1));
         lastChange = nextSetpoint !== prev.setpoint ? now : prev.lastChange;
       }
+    }
+  }
+
+  // Block upward setpoint steps (and fast-warmup) when auto fan is capped and coil/ceiling is already saturated
+  const fanCapped = targetFan === 'auto' && (FAN_RANKS[maxFan] ?? FAN_RANKS.high) < FAN_RANKS.high;
+  if (targetMode === 'heat' && sameBlock && fanCapped && modeTag !== 'coast') {
+    const overheatCfg = Number.parseFloat(acConfig.coil_overheat_temp);
+    const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
+    const ceilingOn = Number.isNaN(poolDeltaCfg) ? DEFAULT_CEILING_POOL_DELTA : poolDeltaCfg;
+    const isSaturated = !Number.isNaN(overheatCfg) && !Number.isNaN(rawT2)
+      ? (prev.modeTag === 'fan-cap-hold' ? rawT2 >= overheatCfg - 4 : rawT2 >= overheatCfg)
+      : (prev.modeTag === 'fan-cap-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn);
+
+    if (isSaturated && (modeTag === 'fast-warmup' || nextSetpoint >= prev.setpoint)) {
+      nextSetpoint = prev.setpoint;
+      lastChange = prev.lastChange;
+      modeTag = 'fan-cap-hold';
     }
   }
 
@@ -770,7 +787,7 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
 
   const targetTemp = Number.parseFloat(target.temp);
   const maxFan = target.max_fan || 'high';
-  const effectiveTemp = getEffectiveTemp(ac, targetTemp, target.mode, target.time, !sensorError);
+  const effectiveTemp = getEffectiveTemp(ac, targetTemp, target.mode, target.time, !sensorError, target.fan, maxFan);
   const effectiveFan = getEffectiveFan(ac, target.fan, targetTemp, target.mode, !sensorError, maxFan);
   const rs = state.roomState[ac.entity_id];
   const base = getBaseSensorId(ac.entity_id);
