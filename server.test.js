@@ -66,10 +66,10 @@ describe('describeStateChange', () => {
     assert.equal(describeStateChange(AC_ID, oldState, newState), null);
   });
 
-  it('reports climate mode, temperature, and fan_mode changes', () => {
-    const oldState = { state: 'heat', attributes: { temperature: 17, fan_mode: 'auto' } };
-    const newState = { state: 'heat', attributes: { temperature: 18, fan_mode: 'high' } };
-    assert.equal(describeStateChange(AC_ID, oldState, newState), 'temp 17->18, fan auto->high');
+  it('reports climate mode, temperature, fan_mode, and preset_mode changes', () => {
+    const oldState = { state: 'heat', attributes: { temperature: 17, fan_mode: 'auto', preset_mode: 'none' } };
+    const newState = { state: 'heat', attributes: { temperature: 18, fan_mode: 'high', preset_mode: 'away' } };
+    assert.equal(describeStateChange(AC_ID, oldState, newState), 'temp 17->18, fan auto->high, preset none->away');
   });
 
   it('ignores unchanged non-climate states and reports actual changes', () => {
@@ -81,13 +81,13 @@ describe('describeStateChange', () => {
 describe('getEffectiveTemp', () => {
   beforeEach(resetState);
 
-  it('heats proportionally in cruise band when room is within 0.8°C below target', () => {
+  it('heats proportionally in cruise band when room is within 1.0°C below target', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 3 };
     const temp = getEffectiveTemp(ac, 17, 'heat', '05:00');
     assert.equal(temp, 19);
   });
 
-  it('triggers fast-warmup override (30°C) immediately when room is >= 0.8°C below target', () => {
+  it('triggers fast-warmup override (30°C) immediately when room is >= 1.0°C below target', () => {
     state.states[SENSOR_ID].state = '16.0';
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 3 };
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 30);
@@ -102,18 +102,18 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 16);
   });
 
-  it('holds fast-warmup with 0.2°C hysteresis and hands back to cruise below 0.6°C error', () => {
+  it('holds fast-warmup with 0.2°C hysteresis and hands back to cruise below 0.8°C error', () => {
     state.states[SENSOR_ID].state = '15.5';
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 3 };
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 30);
 
-    // 0.7°C below target: stays in fast-warmup due to 0.2°C hysteresis
-    state.states[SENSOR_ID].state = '16.3';
+    // 0.9°C below target: stays in fast-warmup due to 0.2°C hysteresis
+    state.states[SENSOR_ID].state = '16.1';
     state.roomState[AC_ID].lastTick = Date.now() - 5 * 60000;
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 30);
 
-    // 0.5°C below target: drops out of fast-warmup into cruise band
-    state.states[SENSOR_ID].state = '16.5';
+    // 0.7°C below target: drops out of fast-warmup into cruise band
+    state.states[SENSOR_ID].state = '16.3';
     state.roomState[AC_ID].lastTick = Date.now() - 20 * 60000;
     const cruiseTemp = getEffectiveTemp(ac, 17, 'heat', '05:00');
     assert.ok(cruiseTemp < 30 && cruiseTemp >= 17);
@@ -184,10 +184,10 @@ describe('getEffectiveTemp', () => {
     const first = getEffectiveTemp(ac, 17, 'heat', '05:00');
     assert.equal(first, 21);
 
-    // 1 minute later: internal coil spikes to 29°C, setpoint must hold at 21°C
+    // 1 minute later: internal temp rises to 23°C (below 8°C ceiling-pool hold), setpoint must hold at 21°C
     state.roomState[AC_ID].lastTick = Date.now() - 60000;
     state.roomState[AC_ID].lastChange = Date.now() - 60000;
-    state.states[AC_ID].attributes.current_temperature = 29;
+    state.states[AC_ID].attributes.current_temperature = 23;
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 21);
 
     // 5 minutes after initial change: allowed to step by at most 0.5°C
@@ -236,7 +236,7 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:30', true, 'auto', 'high'), initial);
     assert.equal(state.roomState[AC_ID].modeTag, 'coil-hold');
 
-    // Room drops into fast-warmup range (>=0.8°C below target): blocked when fan is capped at medium
+    // Room drops into fast-warmup range (>=1.0°C below target): blocked when fan is capped at medium
     state.states[SENSOR_ID].state = '17.0';
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:30', true, 'auto', 'medium'), initial);
     assert.equal(state.roomState[AC_ID].modeTag, 'coil-hold');
@@ -280,8 +280,8 @@ describe('getEffectiveFan', () => {
     getEffectiveTemp(ac, 17, 'heat', '05:00');
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'high');
 
-    // 0.7°C below target -> stays high due to 0.2°C hysteresis
-    state.states[SENSOR_ID].state = '16.3';
+    // 0.9°C below target -> stays high due to 0.2°C hysteresis
+    state.states[SENSOR_ID].state = '16.1';
     getEffectiveTemp(ac, 17, 'heat', '05:00');
     state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'high');
@@ -392,6 +392,17 @@ describe('getEnergyInfo', () => {
     state.states['sensor.152832117696006_total_energy_consumption'].state = '123.65';
     assert.equal(getEnergyInfo(AC_ID, t0 + 15 * 60000), ' kwh=123.65 (~800W)');
   });
+
+  it('clears stale (~W) estimate when AC is idle or compressor is at 0 Hz', () => {
+    const t0 = Date.now();
+    getEnergyInfo(AC_ID, t0);
+    state.states['sensor.152832117696006_total_energy_consumption'].state = '123.65';
+    assert.equal(getEnergyInfo(AC_ID, t0 + 15 * 60000), ' kwh=123.65 (~800W)');
+
+    state.states[AC_ID].attributes.hvac_action = 'idle';
+    assert.equal(getEnergyInfo(AC_ID, t0 + 20 * 60000), ' kwh=123.65');
+    assert.equal(state.energyState[AC_ID].avgW, null);
+  });
 });
 
 describe('getTargetBlock', () => {
@@ -496,6 +507,7 @@ describe('evaluateLogic', () => {
     assert.equal(sent.find(m => m.domain === 'climate' && m.service === 'turn_off'), undefined);
     const prompts1 = sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_away_prompt');
     assert.equal(prompts1.length, 1);
+    assert.match(prompts1[0].service_data.message, /24\+ hours/);
     assert.equal(prompts1[0].service_data.data.priority, 'high');
     assert.equal(prompts1[0].service_data.data.actions.length, 2);
 
@@ -689,5 +701,20 @@ describe('evaluateLogic', () => {
     // Second tick: AC ignored LED (still 'on') and temp mismatches again -> LED is NOT retried
     evaluateLogic(fakeWs);
     assert.equal(sent.filter(m => m.domain === 'switch' && m.service === 'turn_off').length, 1);
+  });
+
+  it('auto-clears Away preset and frost_protect switch if active while heating', () => {
+    state.states[AC_ID].attributes.preset_mode = 'away';
+    state.states['switch.152832117696006_frost_protect'] = { state: 'on' };
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    evaluateLogic(fakeWs);
+
+    const presetCall = sent.find(m => m.domain === 'climate' && m.service === 'set_preset_mode');
+    assert.ok(presetCall, 'expected climate.set_preset_mode call');
+    assert.equal(presetCall.service_data.preset_mode, 'none');
+    const frostCall = sent.find(m => m.domain === 'switch' && m.service === 'turn_off' && m.target.entity_id.includes('switch.152832117696006_frost_protect'));
+    assert.ok(frostCall, 'expected frost_protect switch.turn_off call');
   });
 });

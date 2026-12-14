@@ -452,7 +452,7 @@ class ConfigPage extends LitElement {
 
         <div class="form-group">
           <label for="master">Master Toggle</label>
-          <p class="hint">If you want an option to pause this app scheduling, when this toggle is off, the automation does not run at all (no schedule changes and no auto shutoffs). To use this feature, create an <b>input_boolean</b> (Toggle) helper in <a href="/config/helpers" target="_top">Settings > Devices & Services > Helpers</a> and select it here.</p>
+          <p class="hint">Pauses all scheduling and shutoffs when this toggle is off. Needs an <b>input_boolean</b> helper from <a href="/config/helpers" target="_top">Settings > Devices & Services > Helpers</a>.</p>
 
           <div class="split-line">
 
@@ -481,7 +481,8 @@ class ConfigPage extends LitElement {
           <label>Presence Detection</label>
           <div class="field">
             <label for="zone" class="field-label">Home Zone</label>
-            <p class="hint">Choose your Home Zone here, if you want the ACs to turn off when no one is at home.</p>
+            <p class="hint">Sends a notification asking whether to turn off the ACs when everyone leaves.</p>
+            <p class="hint"><b>Keep ACs ON for normal outings</b> — turning them off only saves energy when away for 24+ hours.</p>
             <select id="zone" .value="${this.config.zone}" @change="${e => this.handleSelect(e, 'zone')}">
               <option value="">-- Select --</option>
               ${this.getOptions('zone')}
@@ -490,7 +491,7 @@ class ConfigPage extends LitElement {
           ${this.config.zone ? html`
             <div class="field">
               <label for="guestMode" class="field-label">Guest Mode Toggle</label>
-              <p class="hint">If you want to keeps the AC schedule running when guests are over even if nobody is in your Home Zone, Create an <b>input_boolean</b> (Toggle) helper in <a href="/config/helpers" target="_top">Settings > Devices & Services > Helpers</a> and select it here.</p>
+              <p class="hint">Skips away notifications when guests are over. Needs an <b>input_boolean</b> helper from <a href="/config/helpers" target="_top">Settings > Devices & Services > Helpers</a>.</p>
               <div class="split-line">
                 <select id="guestMode" .value="${this.config.guest}" @change="${e => this.handleSelect(e, 'guest')}">
                   <option value="">-- None --</option>
@@ -506,7 +507,7 @@ class ConfigPage extends LitElement {
                       .checked="${this.entities.find(e => e.entity_id === this.config.guest)?.state === 'on'}"
                       @change="${() => this.toggleEntity(this.config.guest)}"
                     />
-                    <span class="hint line">(${this.entities.find(e => e.entity_id === this.config.guest)?.state === 'on' ? 'Guest mode is ON - Home zone not checked' : 'Guest mode is OFF - Will turn off the AC when no one at home'})</span>
+                    <span class="hint line">(${this.entities.find(e => e.entity_id === this.config.guest)?.state === 'on' ? 'Guest mode is ON - Home zone not checked' : 'Guest mode is OFF - Will ask via notification when no one is home'})</span>
                   </label>
                 ` : ''}
               </div>
@@ -516,7 +517,7 @@ class ConfigPage extends LitElement {
 
         <div class="form-group">
           <h3>Climate Entities (ACs)</h3>
-          <p class="hint">Add your climate entities and optionally pair a room sensor for smarter temperature and fan control.</p>
+          <p class="hint">Select your ACs and pair a room sensor for accurate temperature and fan control. Leave the tuning fields at default unless needed.</p>
           <div class="box-grid">
             ${this.config.acs.map((ac, i) => html`
               <div class="item-box">
@@ -534,7 +535,7 @@ class ConfigPage extends LitElement {
                 </div>
                 <div class="field">
                   <label for="acSensor-${i}" class="field-label">Room Temperature Sensor</label>
-                  <p class="hint">Optional room sensor; otherwise uses the AC's own reading.</p>
+                  <p class="hint">Uses this room sensor instead of the AC's built-in sensor.</p>
                   <select id="acSensor-${i}" .value="${ac.temp_sensor || ''}" @change="${e => this.updateAc(i, 'temp_sensor', e.target.value)}">
                     <option value="">-- No External Sensor --</option>
                     ${tempSensors.map(e => html`
@@ -583,7 +584,7 @@ class ConfigPage extends LitElement {
                   </div>
                   <div class="field">
                     <label for="acMult-${i}" class="field-label">Temperature Multiplier</label>
-                    <p class="hint">How strongly the gap to your target temperature pushes the AC target (default 1).</p>
+                    <p class="hint">How aggressively the AC reacts to the gap between room and target temp (default 1).</p>
                     <input
                       id="acMult-${i}"
                       type="number"
@@ -596,7 +597,7 @@ class ConfigPage extends LitElement {
                   </div>
                   <div class="field">
                     <label for="acCeilingDelta-${i}" class="field-label">Ceiling Pool Δ (°C)</label>
-                    <p class="hint">How much warmer the AC reading is than the room before forcing high fan (default 8°C).</p>
+                    <p class="hint">AC-to-room temp gap that forces high fan (default 8°C).</p>
                     <input
                       id="acCeilingDelta-${i}"
                       type="number"
@@ -609,7 +610,7 @@ class ConfigPage extends LitElement {
                   </div>
                   <div class="field">
                     <label for="acHighHz-${i}" class="field-label">High Fan Hz</label>
-                    <p class="hint">Switches to high fan at this compressor frequency (default 40 Hz). Skipped if fan is not set to auto or no Hz is reported by your entity.</p>
+                    <p class="hint">Compressor Hz that forces high fan (default 40 Hz, auto fan only).</p>
                     <input
                       id="acHighHz-${i}"
                       type="number"
@@ -622,7 +623,7 @@ class ConfigPage extends LitElement {
                   </div>
                   <div class="field">
                     <label for="acOverheat-${i}" class="field-label">Coil Overheat Guard (°C)</label>
-                    <p class="hint">Optional; forces high fan above this coil temperature. Skipped if fan is not set to auto or no coil reading is reported by your entity.</p>
+                    <p class="hint">Forces high fan and holds setpoint above this coil temp (auto fan only).</p>
                     <input
                       id="acOverheat-${i}"
                       type="number"
@@ -651,7 +652,7 @@ class ConfigPage extends LitElement {
 
         <div class="form-group">
           <label for="windows">Window/Door Sensors</label>
-          <p class="hint">Optional (can be left empty): turns off all ACs if any selected window or door is open.${!isMobile ? html` Hold <b>${multiKey}</b> to select multiple entities.` : ''}</p>
+          <p class="hint">Turns off all ACs if any selected window or door stays open for 3 minutes.${!isMobile ? html` Hold <b>${multiKey}</b> to select multiple.` : ''}</p>
           <select id="windows" multiple @change="${e => this.handleMultiSelect(e, 'windows')}">
             ${this.entities.filter(e => e.entity_id.startsWith('binary_sensor')).map(e => html`
               <option value="${e.entity_id}" ?selected="${this.config.windows.includes(e.entity_id)}">
@@ -663,7 +664,7 @@ class ConfigPage extends LitElement {
 
         <div class="form-group">
           <label for="outdoorTemp">Outdoor Temperature (for logs)</label>
-          <p class="hint">Optional: select a weather entity or outdoor temperature sensor to log alongside heartbeats for efficiency analysis.</p>
+          <p class="hint">Logs outdoor temperature with heartbeats for efficiency tracking.</p>
           <select id="outdoorTemp" .value="${this.config.outdoor_temp || ''}" @change="${e => this.handleSelect(e, 'outdoor_temp')}">
             <option value="">-- None --</option>
             ${outdoorEntities.map(e => html`
@@ -676,7 +677,8 @@ class ConfigPage extends LitElement {
 
         <div class="form-group">
           <h3>Schedule Blocks</h3>
-          <p class="hint">Blocks are automatically sorted by time. Order does not matter.</p>
+          <p class="hint"><b>Keep one flat temperature all day to save money.</b> Varying temperatures is supported, but reheating usually costs more.</p>
+          <p class="hint">Blocks sort automatically by time.</p>
           <div class="box-grid">
             ${this.config.schedule.map((block, i) => html`
               <div class="item-box">

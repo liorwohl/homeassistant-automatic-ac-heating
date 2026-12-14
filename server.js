@@ -30,8 +30,8 @@ const AWAY_PROMPT_TAG = 'ac_away_prompt';         // Notification ID so the prom
 const CMD_DEDUP_MS = 10000;                       // Ignore identical service calls within this window (prevents double-fires)
 
 // Temperature control thresholds (°C)
-const FAST_WARMUP_DELTA = 0.8;                    // Blast max_temp (30°C) when room is >= this much below target
-const FAST_WARMUP_HYSTERESIS = 0.2;               // Exit fast-warmup only once room is within (0.8 - 0.2 = 0.6°C) of target
+const FAST_WARMUP_DELTA = 1.0;                    // Blast max_temp (30°C) when room is >= this much below target
+const FAST_WARMUP_HYSTERESIS = 0.2;               // Exit fast-warmup only once room is within (1.0 - 0.2 = 0.8°C) of target
 const COAST_DELTA = 0.3;                          // Drop to min_temp (17°C) once room is >= this much above target
 
 // Auto fan speed defaults (can be overridden per AC in UI; ignored if entity has no hz or t2)
@@ -94,6 +94,11 @@ function rebuildRelevantEntities() {
 // Derive base sensor prefix (e.g. sensor.152832117696006) from a climate entity ID
 function getBaseSensorId(acEntityId) {
   return acEntityId.replace(/^climate\./, 'sensor.').replace(/_climate$/, '');
+}
+
+// Derive base switch prefix (e.g. switch.152832117696006) from a climate entity ID
+function getBaseSwitchId(acEntityId) {
+  return acEntityId.replace(/^climate\./, 'switch.').replace(/_climate$/, '');
 }
 
 // Clamp an auto fan speed to the configured max_fan ceiling
@@ -230,6 +235,11 @@ export function describeStateChange(entityId, oldState, newState) {
     if (oldFan !== newFan) {
       diffs.push(`fan ${oldFan ?? 'none'}->${newFan ?? 'none'}`);
     }
+    const oldPreset = oldState?.attributes?.preset_mode;
+    const newPreset = newState?.attributes?.preset_mode;
+    if (oldPreset !== newPreset) {
+      diffs.push(`preset ${oldPreset ?? 'none'}->${newPreset ?? 'none'}`);
+    }
     return diffs.length ? diffs.join(', ') : null;
   }
 
@@ -239,16 +249,20 @@ export function describeStateChange(entityId, oldState, newState) {
   return `${oldState?.state ?? 'none'}->${newState?.state ?? 'none'}`;
 }
 
+// Check if an identical service call was already sent within CMD_DEDUP_MS
+function isDuplicateCmd(domain, service, entityIds, data = {}) {
+  const dedupKey = `${domain}.${service}:${(entityIds || []).join(',')}`;
+  const prevCmd = state.lastCmds[dedupKey];
+  return Boolean(prevCmd && prevCmd.val === JSON.stringify(data) && (Date.now() - prevCmd.ts) < CMD_DEDUP_MS);
+}
+
 // Send a service call to Home Assistant over WebSocket (deduplicated within CMD_DEDUP_MS)
 function callService(ws, domain, service, entityIds, data = {}) {
-  const dedupKey = `${domain}.${service}:${(entityIds || []).join(',')}`;
-  const dedupVal = JSON.stringify(data);
-  const prevCmd = state.lastCmds[dedupKey];
-  const now = Date.now();
-  if (prevCmd && prevCmd.val === dedupVal && (now - prevCmd.ts) < CMD_DEDUP_MS) {
+  if (isDuplicateCmd(domain, service, entityIds, data)) {
     return;
   }
-  state.lastCmds[dedupKey] = { val: dedupVal, ts: now };
+  const dedupKey = `${domain}.${service}:${(entityIds || []).join(',')}`;
+  state.lastCmds[dedupKey] = { val: JSON.stringify(data), ts: Date.now() };
 
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     log(`[ERROR] Cannot send ${domain}.${service} - WebSocket is disconnected!`);
@@ -269,7 +283,7 @@ function callService(ws, domain, service, entityIds, data = {}) {
 // Mute the AC beep (prompt_tone) before sending commands
 function ensureSilent(ws, acEntityIds) {
   const switchesToMute = acEntityIds
-    .map(id => `${id.replace(/^climate\./, 'switch.').replace(/_climate$/, '')}_prompt_tone`)
+    .map(id => `${getBaseSwitchId(id)}_prompt_tone`)
     .filter(switchId => state.states[switchId] && state.states[switchId].state !== 'off');
 
   if (switchesToMute.length > 0) {
@@ -282,7 +296,7 @@ function sendAwayPrompt(ws, timeStr) {
   log(`[AWAY] House empty — asking whether to turn off ACs (${timeStr})`);
   callService(ws, 'notify', 'notify', null, {
     title: `🚨 Left the house — AC is still ON (${timeStr})`,
-    message: 'Out for more than 4 hours? Tap a button (defaults to keeping AC ON).',
+    message: 'Out for 24+ hours? Tap a button (defaults to keeping AC ON).',
     data: {
       tag: AWAY_PROMPT_TAG,
       ttl: 0,
@@ -344,7 +358,7 @@ function getOutdoorTempInfo() {
 
 // Read direct power sensor if active (>0W seen), otherwise estimate Watts from cumulative kWh
 export function getEnergyInfo(acEntityId, now) {
-  const base = acEntityId.replace(/^climate\./, 'sensor.').replace(/_climate$/, '');
+  const base = getBaseSensorId(acEntityId);
   const energyId = `${base}_total_energy_consumption`;
   const rawKwh = Number.parseFloat(state.states[energyId]?.state);
 
@@ -362,6 +376,14 @@ export function getEnergyInfo(acEntityId, now) {
 
   if (Number.isNaN(rawKwh)) {
     return '';
+  }
+
+  const acState = state.states[acEntityId];
+  const hz = Number.parseFloat(state.states[`${base}_compressor_frequency`]?.state);
+  const isIdle = acState?.state === 'off' || acState?.attributes?.hvac_action === 'idle' || (!Number.isNaN(hz) && hz === 0);
+  if (isIdle) {
+    state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW: null, hasDirectPower: false };
+    return ` kwh=${rawKwh}`;
   }
 
   let avgW = prevE?.avgW ?? null;
@@ -461,7 +483,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   let modeTag = 'cruise';
 
   if (targetMode === 'heat' && rawError >= warmupThreshold) {
-    // Blast at maxTemp when room is >= 0.8°C below target (exit only below 0.6°C)
+    // Blast at maxTemp when room is >= 1.0°C below target (exit only below 0.8°C)
     nextSetpoint = maxTemp;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'fast-warmup';
@@ -802,12 +824,29 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
     ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
     : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + hzInfo + t2Info + actionInfo + energyInfo;
 
+  // Auto-clear Midea Frost Protect / Away preset if it flips on while heating
+  if (target.mode === 'heat') {
+    const frostSwitchId = `${getBaseSwitchId(ac.entity_id)}_frost_protect`;
+    const presetAway = s.attributes?.preset_mode === 'away';
+    const frostOn = state.states[frostSwitchId]?.state === 'on';
+    if (presetAway || frostOn) {
+      const dupPreset = presetAway && isDuplicateCmd('climate', 'set_preset_mode', [ac.entity_id], { preset_mode: 'none' });
+      const dupFrost = frostOn && isDuplicateCmd('switch', 'turn_off', [frostSwitchId]);
+      if ((presetAway && !dupPreset) || (frostOn && !dupFrost)) {
+        log(`[WARN] ${ac.entity_id}: Frost Protect / Away preset active while heating -> clearing`);
+      }
+      actions.clearAway.push({ entity_id: ac.entity_id, presetAway, frostSwitchId: frostOn ? frostSwitchId : null });
+    }
+  }
+
   const targetLed = target.led !== false;
   const scheduleKey = `${target.time}|${target.mode}|${target.temp}|${target.fan}|${maxFan}|${targetLed}`;
 
   // Turn AC on or switch mode immediately if it doesn't match the schedule
   if (s.state !== target.mode) {
-    log(`[DECISION] ${ac.entity_id}: mode ${s.state} -> ${target.mode}, set=${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}), fan=${effectiveFan || 'unchanged'} (block ${target.time})`);
+    if (!isDuplicateCmd('climate', 'set_temperature', [ac.entity_id], { temperature: effectiveTemp, hvac_mode: target.mode })) {
+      log(`[DECISION] ${ac.entity_id}: mode ${s.state} -> ${target.mode}, set=${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}), fan=${effectiveFan || 'unchanged'} (block ${target.time})`);
+    }
     actions.temp.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
     if (effectiveFan) {
       actions.fan.push({ entity_id: ac.entity_id, fan: effectiveFan });
@@ -833,11 +872,15 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   }
 
   if (tempMismatch) {
-    log(`[DECISION] ${ac.entity_id}: temp ${currentTemp}°C -> ${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
+    if (!isDuplicateCmd('climate', 'set_temperature', [ac.entity_id], { temperature: effectiveTemp, hvac_mode: target.mode })) {
+      log(`[DECISION] ${ac.entity_id}: temp ${currentTemp}°C -> ${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
+    }
     actions.temp.push({ entity_id: ac.entity_id, temp: effectiveTemp, mode: target.mode });
   }
   if (fanMismatch) {
-    log(`[DECISION] ${ac.entity_id}: fan ${s.attributes.fan_mode} -> ${effectiveFan} (block ${target.time})`);
+    if (!state.pendingFanTimers[ac.entity_id] && !isDuplicateCmd('climate', 'set_fan_mode', [ac.entity_id], { fan_mode: effectiveFan })) {
+      log(`[DECISION] ${ac.entity_id}: fan ${s.attributes.fan_mode} -> ${effectiveFan} (block ${target.time})`);
+    }
     actions.fan.push({ entity_id: ac.entity_id, fan: effectiveFan });
   }
   if ((tempMismatch || fanMismatch) && scheduleChanged) {
@@ -856,6 +899,18 @@ function dispatchActions(ws, actions, timeStr) {
       title: `🛑 Turning OFF ${names} (${timeStr})`,
       message: 'Reason: Scheduled off period'
     });
+  }
+
+  if (actions.clearAway.length > 0) {
+    ensureSilent(ws, actions.clearAway.map(a => a.entity_id));
+    for (const { entity_id, presetAway, frostSwitchId } of actions.clearAway) {
+      if (presetAway) {
+        callService(ws, 'climate', 'set_preset_mode', [entity_id], { preset_mode: 'none' });
+      }
+      if (frostSwitchId) {
+        callService(ws, 'switch', 'turn_off', [frostSwitchId]);
+      }
+    }
   }
 
   const allUpdateIds = [...new Set([...actions.temp.map(a => a.entity_id), ...actions.fan.map(a => a.entity_id)])];
@@ -894,7 +949,7 @@ function dispatchActions(ws, actions, timeStr) {
 
     // Command 3: Display LED (fire-once alongside schedule/mode transitions; never retried on ticks)
     for (const { entity_id, led } of actions.led) {
-      const ledSwitchId = `${entity_id.replace(/^climate\./, 'switch.').replace(/_climate$/, '')}_screen_display`;
+      const ledSwitchId = `${getBaseSwitchId(entity_id)}_screen_display`;
       const ledState = state.states[ledSwitchId]?.state;
       const desiredState = led ? 'on' : 'off';
       if (ledState && ledState !== desiredState) {
@@ -956,7 +1011,7 @@ export function evaluateLogic(ws) {
     return;
   }
 
-  const actions = { turnOff: [], temp: [], fan: [], led: [], notify: [], offlineAcs: [], offlineSensors: [] };
+  const actions = { turnOff: [], clearAway: [], temp: [], fan: [], led: [], notify: [], offlineAcs: [], offlineSensors: [] };
   for (const ac of state.config.acs) {
     evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions);
   }
