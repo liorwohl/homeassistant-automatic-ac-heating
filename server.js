@@ -235,10 +235,10 @@ export function describeStateChange(entityId, oldState, newState) {
     if (oldFan !== newFan) {
       diffs.push(`fan ${oldFan ?? 'none'}->${newFan ?? 'none'}`);
     }
-    const oldPreset = oldState?.attributes?.preset_mode;
-    const newPreset = newState?.attributes?.preset_mode;
+    const oldPreset = oldState?.attributes?.preset_mode ?? 'none';
+    const newPreset = newState?.attributes?.preset_mode ?? 'none';
     if (oldPreset !== newPreset) {
-      diffs.push(`preset ${oldPreset ?? 'none'}->${newPreset ?? 'none'}`);
+      diffs.push(`preset ${oldPreset}->${newPreset}`);
     }
     return diffs.length ? diffs.join(', ') : null;
   }
@@ -445,18 +445,20 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
 
   const now = Date.now();
   const prev = state.roomState[acConfig.entity_id];
-  const sameBlock = prev?.blockTime === blockTime;
+  const sameTarget = Boolean(prev && prev.targetTemp === targetTemp && prev.targetMode === targetMode);
 
   // Hold setpoint during defrost (explicit hvac_action, T2 < 15°C, or >=4°C intake / >=8°C T2 drop while compressor is running)
   const hz = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
   const compressorOff = !Number.isNaN(hz) && hz === 0;
+  const isIdle = compressorOff || attributes?.hvac_action === 'idle';
   const isCoilDrop = !compressorOff && prev?.modeTag !== 'coast' && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
   const isT2Drop = prev?.modeTag !== 'coast' && !Number.isNaN(rawT2) && (rawT2 < 15 || (!compressorOff && typeof prev?.t2 === 'number' && rawT2 <= prev.t2 - T2_DEFROST_DROP_DELTA));
-  if (targetMode === 'heat' && sameBlock && (attributes?.hvac_action === 'defrosting' || isCoilDrop || isT2Drop)) {
+  if (targetMode === 'heat' && sameTarget && (attributes?.hvac_action === 'defrosting' || isCoilDrop || isT2Drop)) {
     state.roomState[acConfig.entity_id] = {
       ...prev,
       rawRoom,
       rawInternal,
+      blockTime,
       lastTick: now,
       modeTag: 'defrost-hold'
     };
@@ -464,10 +466,10 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   }
 
   // Smooth room and internal AC temps over a 20-minute window
-  const dtMin = sameBlock ? Math.max(0, (now - prev.lastTick) / MINUTE_MS) : 0;
-  const alpha = sameBlock ? Math.min(1, dtMin / 20) : 1;
-  const room = sameBlock ? prev.room + alpha * (rawRoom - prev.room) : rawRoom;
-  const internal = sameBlock ? prev.internal + alpha * (rawInternal - prev.internal) : rawInternal;
+  const dtMin = sameTarget ? Math.max(0, (now - prev.lastTick) / MINUTE_MS) : 0;
+  const alpha = sameTarget ? Math.min(1, dtMin / 20) : 1;
+  const room = sameTarget ? prev.room + alpha * (rawRoom - prev.room) : rawRoom;
+  const internal = sameTarget ? prev.internal + alpha * (rawInternal - prev.internal) : rawInternal;
 
   const step = Number.parseFloat(attributes?.target_temp_step) || 0.5;
   const heatOffset = targetMode === 'heat' ? (Number.parseFloat(acConfig.heat_offset) || 0) : 0;
@@ -475,7 +477,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const rawError = targetTemp - rawRoom;
   const error = targetTemp - room;
 
-  const inFastWarmup = sameBlock && prev.modeTag === 'fast-warmup';
+  const inFastWarmup = sameTarget && prev.modeTag === 'fast-warmup';
   const warmupThreshold = inFastWarmup ? FAST_WARMUP_DELTA - FAST_WARMUP_HYSTERESIS : FAST_WARMUP_DELTA;
 
   let nextSetpoint;
@@ -496,17 +498,17 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     // Cruise band: adjust relative to smoothed AC temp, max 0.5°C per 5 minutes
     const desired = Math.min(maxTemp, Math.max(minTemp, internal + heatOffset + error * tempMultiplier));
 
-    if (!sameBlock || prev.modeTag === 'fast-warmup') {
+    const jumpDirect = !sameTarget || prev.modeTag === 'fast-warmup' || prev.modeTag === 'coast' || (isIdle && prev.modeTag === 'cruise');
+    if (jumpDirect) {
       nextSetpoint = Number((Math.round(desired / step) * step).toFixed(1));
-      lastChange = now;
+      lastChange = nextSetpoint !== prev?.setpoint ? now : (prev?.lastChange ?? now);
     } else {
       const minSinceChange = Math.max(0, (now - prev.lastChange) / MINUTE_MS);
       if (minSinceChange < RATE_LIMIT_MINUTES) {
         nextSetpoint = prev.setpoint;
         lastChange = prev.lastChange;
       } else {
-        const maxDelta = (step / RATE_LIMIT_MINUTES) * minSinceChange;
-        const delta = Math.max(-maxDelta, Math.min(maxDelta, desired - prev.setpoint));
+        const delta = Math.max(-step, Math.min(step, desired - prev.setpoint));
         nextSetpoint = Number((Math.round((prev.setpoint + delta) / step) * step).toFixed(1));
         lastChange = nextSetpoint !== prev.setpoint ? now : prev.lastChange;
       }
@@ -515,7 +517,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
 
   // Block upward setpoint steps when coil/ceiling is saturated (also blocks fast-warmup when auto fan is capped)
   const fanCapped = targetFan === 'auto' && (FAN_RANKS[maxFan] ?? FAN_RANKS.high) < FAN_RANKS.high;
-  if (targetMode === 'heat' && sameBlock && modeTag !== 'coast') {
+  if (targetMode === 'heat' && sameTarget && modeTag !== 'coast') {
     const overheatCfg = Number.parseFloat(acConfig.coil_overheat_temp);
     const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
     const ceilingOn = Number.isNaN(poolDeltaCfg) ? DEFAULT_CEILING_POOL_DELTA : poolDeltaCfg;
@@ -537,13 +539,15 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     rawRoom,
     rawInternal,
     setpoint: nextSetpoint,
-    fan: sameBlock ? prev?.fan : undefined,
+    targetTemp,
+    targetMode,
+    fan: sameTarget ? prev?.fan : undefined,
     blockTime,
     lastTick: now,
     lastChange,
     modeTag,
     t2: Number.isNaN(rawT2) ? prev?.t2 : rawT2,
-    fanChangedAt: sameBlock ? prev?.fanChangedAt : 0
+    fanChangedAt: sameTarget ? prev?.fanChangedAt : 0
   };
   return nextSetpoint;
 }

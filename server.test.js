@@ -66,10 +66,13 @@ describe('describeStateChange', () => {
     assert.equal(describeStateChange(AC_ID, oldState, newState), null);
   });
 
-  it('reports climate mode, temperature, fan_mode, and preset_mode changes', () => {
+  it('reports climate mode, temperature, fan_mode, and preset_mode changes without none->none noise', () => {
     const oldState = { state: 'heat', attributes: { temperature: 17, fan_mode: 'auto', preset_mode: 'none' } };
     const newState = { state: 'heat', attributes: { temperature: 18, fan_mode: 'high', preset_mode: 'away' } };
     assert.equal(describeStateChange(AC_ID, oldState, newState), 'temp 17->18, fan auto->high, preset none->away');
+
+    const unavail = { state: 'unavailable', attributes: {} };
+    assert.equal(describeStateChange(AC_ID, oldState, unavail), 'mode heat->unavailable, temp 17->none, fan auto->none');
   });
 
   it('ignores unchanged non-climate states and reports actual changes', () => {
@@ -258,6 +261,54 @@ describe('getEffectiveTemp', () => {
     state.states[SENSOR_ID].state = '17.5';
     state.states[AC_ID].attributes.current_temperature = 26.5;
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:30', true, 'auto', 'high'), initial);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coil-hold');
+  });
+
+  it('jumps straight to desired setpoint when exiting coast or waking up from idle in cruise', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '18.5';
+    state.states[AC_ID].attributes.current_temperature = 20;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), 17);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coast');
+
+    // Room cools below target: jumps straight to desired instead of crawling 0.5°C
+    state.roomState[AC_ID].lastTick = Date.now() - 20 * 60000;
+    state.states[SENSOR_ID].state = '17.4';
+    state.states[AC_ID].attributes.current_temperature = 21;
+    const woke = getEffectiveTemp(ac, 18, 'heat', '08:30');
+    assert.equal(woke, 21);
+  });
+
+  it('caps setpoint step to 0.5°C per tick even after hours in coil-hold', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5, coil_overheat_temp: 46 };
+    state.states[SENSOR_ID].state = '17.6';
+    state.states[AC_ID].attributes.current_temperature = 26;
+    state.states[T2_ID] = { state: '47' };
+    const initial = getEffectiveTemp(ac, 18, 'heat', '08:30');
+    state.roomState[AC_ID].modeTag = 'coil-hold';
+    state.roomState[AC_ID].lastTick = Date.now() - 180 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 180 * 60000;
+
+    // T2 cools below hold release while room is still cool -> steps by at most 0.5°C, not +2.5°C
+    state.states[SENSOR_ID].state = '17.3';
+    state.states[AC_ID].attributes.current_temperature = 28;
+    state.states[T2_ID] = { state: '40' };
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), initial + 0.5);
+  });
+
+  it('preserves coil-hold across schedule blocks when targetTemp and targetMode do not change', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5, coil_overheat_temp: 46 };
+    state.states[SENSOR_ID].state = '17.8';
+    state.states[AC_ID].attributes.current_temperature = 26;
+    state.states[T2_ID] = { state: '49' };
+    const initial = getEffectiveTemp(ac, 18.5, 'heat', '08:30', true, 'auto', 'high');
+
+    // 23:00 block starts with same 18.5°C target (only max_fan changes to medium) -> must stay in coil-hold
+    state.roomState[AC_ID].lastTick = Date.now() - 10 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 10 * 60000;
+    state.states[SENSOR_ID].state = '17.6';
+    state.states[AC_ID].attributes.current_temperature = 28.5;
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '23:00', true, 'auto', 'medium'), initial);
     assert.equal(state.roomState[AC_ID].modeTag, 'coil-hold');
   });
 });
