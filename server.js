@@ -476,6 +476,10 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const tempMultiplier = Number.parseFloat(acConfig.temp_multiplier) || 1;
   const rawError = targetTemp - rawRoom;
   const error = targetTemp - room;
+  const nearTargetTaper = 0.4;
+  const effectiveMultiplier = (rawError > 0 && rawError < nearTargetTaper)
+    ? tempMultiplier * (rawError / nearTargetTaper)
+    : tempMultiplier;
 
   const inFastWarmup = sameTarget && prev.modeTag === 'fast-warmup';
   const warmupThreshold = inFastWarmup ? FAST_WARMUP_DELTA - FAST_WARMUP_HYSTERESIS : FAST_WARMUP_DELTA;
@@ -496,7 +500,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     modeTag = 'coast';
   } else {
     // Cruise band: adjust relative to smoothed AC temp, max 0.5°C per 5 minutes
-    const desired = Math.min(maxTemp, Math.max(minTemp, internal + heatOffset + error * tempMultiplier));
+    const desired = Math.min(maxTemp, Math.max(minTemp, internal + heatOffset + error * effectiveMultiplier));
 
     const jumpDirect = !sameTarget || prev.modeTag === 'fast-warmup' || prev.modeTag === 'coast' || (isIdle && prev.modeTag === 'cruise');
     if (jumpDirect) {

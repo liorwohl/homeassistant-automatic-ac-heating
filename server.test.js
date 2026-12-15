@@ -311,6 +311,15 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '23:00', true, 'auto', 'medium'), initial);
     assert.equal(state.roomState[AC_ID].modeTag, 'coil-hold');
   });
+
+  it('tapers temp_multiplier smoothly when room is within 0.4°C below target', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    // 0.2°C below target (18.3 vs 18.5): taper halves 5x -> 2.5x (+0.5°C instead of +1.0°C)
+    // internal=31.5, offset=-3, error=0.2, effectiveMult=2.5 => 31.5 - 3 + 0.5 = 29.0 (vs 30 without taper)
+    state.states[SENSOR_ID].state = '18.3';
+    state.states[AC_ID].attributes.current_temperature = 31.5;
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '11:40'), 29);
+  });
 });
 
 describe('getEffectiveFan', () => {
