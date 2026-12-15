@@ -144,6 +144,26 @@ class ConfigPage extends LitElement {
       gap: 0.2rem;
     }
 
+    details {
+      margin: 0.5rem 0 0.65rem 0;
+
+      > summary {
+        cursor: pointer;
+        font-size: 0.85rem;
+        font-weight: 500;
+        color: var(--text-muted);
+        margin-bottom: 0.5rem;
+      }
+    }
+
+    input[type="range"] {
+      flex: 1;
+      min-width: 0;
+      padding: 0;
+      accent-color: var(--accent-color);
+      cursor: pointer;
+    }
+
     .field-label {
       font-size: 0.75rem;
       font-weight: 500;
@@ -188,7 +208,7 @@ class ConfigPage extends LitElement {
       display: flex;
       flex-direction: column;
       gap: 0.75rem;
-      margin: 0.75rem 0 1rem;
+      margin: 0.75rem 0 1rem 0;
 
       .timeline {
         display: flex;
@@ -307,7 +327,10 @@ class ConfigPage extends LitElement {
 
   updateAc(index, field, value) {
     const ac = this.config.acs[index];
-    ac[field] = value;
+    const numericFields = new Set(['min_temp', 'max_temp', 'heat_offset', 'temp_multiplier', 'ceiling_pool_delta', 'fan_high_hz', 'coil_overheat_temp']);
+    ac[field] = value === '' && numericFields.has(field)
+      ? ''
+      : (numericFields.has(field) ? Number.parseFloat(value) : value);
     if (field === 'entity_id') {
       Object.assign(ac, this.getAcDefaults(value));
     }
@@ -325,7 +348,7 @@ class ConfigPage extends LitElement {
   }
 
   updateBlock(index, field, value) {
-    this.config.schedule[index][field] = field === 'temp' ? parseFloat(value) : value;
+    this.config.schedule[index][field] = field === 'temp' ? Number.parseFloat(value) : value;
     this.requestUpdate();
   }
 
@@ -546,94 +569,73 @@ class ConfigPage extends LitElement {
                   </select>
                 </div>
                 ${ac.temp_sensor ? html`
-                  <div class="field">
-                    <label for="acMinTemp-${i}" class="field-label">Min Temp (°C)</label>
-                    <p class="hint">Lowest target the app can set on the AC.</p>
-                    <input
-                      id="acMinTemp-${i}"
-                      type="number"
-                      step="1"
-                      required
-                      .value="${ac.min_temp ?? ''}"
-                      @change="${e => this.updateAc(i, 'min_temp', e.target.value)}"
-                    >
-                  </div>
-                  <div class="field">
-                    <label for="acMaxTemp-${i}" class="field-label">Max Temp (°C)</label>
-                    <p class="hint">Highest target the app can set on the AC.</p>
-                    <input
-                      id="acMaxTemp-${i}"
-                      type="number"
-                      step="1"
-                      required
-                      .value="${ac.max_temp ?? ''}"
-                      @change="${e => this.updateAc(i, 'max_temp', e.target.value)}"
-                    >
-                  </div>
-                  <div class="field">
-                    <label for="acOffset-${i}" class="field-label">Heat Offset (°C)</label>
-                    <p class="hint">Shifts the AC target relative to its own reading in heat mode.</p>
-                    <input
-                      id="acOffset-${i}"
-                      type="number"
-                      step="0.5"
-                      placeholder="e.g. -3"
-                      .value="${ac.heat_offset ?? ''}"
-                      @change="${e => this.updateAc(i, 'heat_offset', e.target.value)}"
-                    >
-                  </div>
-                  <div class="field">
-                    <label for="acMult-${i}" class="field-label">Temperature Multiplier</label>
-                    <p class="hint">How aggressively the AC reacts to the gap between room and target temp (default 1).</p>
-                    <input
-                      id="acMult-${i}"
-                      type="number"
-                      step="0.5"
-                      min="1"
-                      placeholder="e.g. 5"
-                      .value="${ac.temp_multiplier ?? ''}"
-                      @change="${e => this.updateAc(i, 'temp_multiplier', e.target.value)}"
-                    >
-                  </div>
-                  <div class="field">
-                    <label for="acCeilingDelta-${i}" class="field-label">Ceiling Pool Δ (°C)</label>
-                    <p class="hint">AC-to-room temp gap that forces high fan (default 8°C).</p>
-                    <input
-                      id="acCeilingDelta-${i}"
-                      type="number"
-                      step="0.5"
-                      min="1"
-                      placeholder="8"
-                      .value="${ac.ceiling_pool_delta ?? ''}"
-                      @change="${e => this.updateAc(i, 'ceiling_pool_delta', e.target.value)}"
-                    >
-                  </div>
-                  <div class="field">
-                    <label for="acHighHz-${i}" class="field-label">High Fan Hz</label>
-                    <p class="hint">Compressor Hz that forces high fan (default 40 Hz, auto fan only).</p>
-                    <input
-                      id="acHighHz-${i}"
-                      type="number"
-                      step="1"
-                      min="15"
-                      placeholder="40"
-                      .value="${ac.fan_high_hz ?? ''}"
-                      @change="${e => this.updateAc(i, 'fan_high_hz', e.target.value)}"
-                    >
-                  </div>
-                  <div class="field">
-                    <label for="acOverheat-${i}" class="field-label">Coil Overheat Guard (°C)</label>
-                    <p class="hint">Forces high fan and holds setpoint above this coil temp (auto fan only).</p>
-                    <input
-                      id="acOverheat-${i}"
-                      type="number"
-                      step="1"
-                      min="25"
-                      placeholder="optional (e.g. 46)"
-                      .value="${ac.coil_overheat_temp ?? ''}"
-                      @change="${e => this.updateAc(i, 'coil_overheat_temp', e.target.value)}"
-                    >
-                  </div>
+                  <details>
+                    <summary>Advanced</summary>
+                    <div class="field">
+                      <label for="acMinTemp-${i}" class="field-label">Min Temp (°C)</label>
+                      <p class="hint">Lowest target the app can set on the AC.</p>
+                      <input
+                        id="acMinTemp-${i}"
+                        type="number"
+                        step="1"
+                        required
+                        .value="${ac.min_temp ?? ''}"
+                        @change="${e => this.updateAc(i, 'min_temp', e.target.value)}"
+                      >
+                    </div>
+                    <div class="field">
+                      <label for="acMaxTemp-${i}" class="field-label">Max Temp (°C)</label>
+                      <p class="hint">Highest target the app can set on the AC.</p>
+                      <input
+                        id="acMaxTemp-${i}"
+                        type="number"
+                        step="1"
+                        required
+                        .value="${ac.max_temp ?? ''}"
+                        @change="${e => this.updateAc(i, 'max_temp', e.target.value)}"
+                      >
+                    </div>
+                    <div class="field">
+                      <label for="acOffset-${i}" class="field-label">Heat Offset (°C)</label>
+                      <p class="hint">Shifts the AC target relative to its own reading in heat mode (Default: -3°C).</p>
+                      <div class="split-line">
+                        <input id="acOffset-${i}" type="range" min="-8" max="4" step="0.5" .value="${ac.heat_offset ?? -3}" @input="${e => this.updateAc(i, 'heat_offset', e.target.value)}">
+                        <span class="hint">${ac.heat_offset ?? -3}°C</span>
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label for="acMult-${i}" class="field-label">Temperature Multiplier</label>
+                      <p class="hint">How aggressively the AC reacts to the gap between room and target temp (Default: 1).</p>
+                      <div class="split-line">
+                        <input id="acMult-${i}" type="range" min="1" max="10" step="0.5" .value="${ac.temp_multiplier ?? 1}" @input="${e => this.updateAc(i, 'temp_multiplier', e.target.value)}">
+                        <span class="hint">${ac.temp_multiplier ?? 1}×</span>
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label for="acCeilingDelta-${i}" class="field-label">Ceiling Pool Δ (°C)</label>
+                      <p class="hint">AC-to-room temp gap that forces high fan (Default: 8°C).</p>
+                      <div class="split-line">
+                        <input id="acCeilingDelta-${i}" type="range" min="2" max="15" step="0.5" .value="${ac.ceiling_pool_delta ?? 8}" @input="${e => this.updateAc(i, 'ceiling_pool_delta', e.target.value)}">
+                        <span class="hint">${ac.ceiling_pool_delta ?? 8}°C</span>
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label for="acHighHz-${i}" class="field-label">High Fan Hz</label>
+                      <p class="hint">Compressor Hz that forces high fan. Only applies when schedule fan speed is set to Auto (Default: 40 Hz).</p>
+                      <div class="split-line">
+                        <input id="acHighHz-${i}" type="range" min="15" max="85" step="1" .value="${ac.fan_high_hz ?? 40}" @input="${e => this.updateAc(i, 'fan_high_hz', e.target.value)}">
+                        <span class="hint">${ac.fan_high_hz ?? 40} Hz</span>
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label for="acOverheat-${i}" class="field-label">Coil Overheat Guard (°C)</label>
+                      <p class="hint">Forces high fan and holds setpoint above this coil temp. High fan override only applies when schedule fan speed is set to Auto (Default: 46°C).</p>
+                      <div class="split-line">
+                        <input id="acOverheat-${i}" type="range" min="30" max="60" step="1" .value="${ac.coil_overheat_temp ?? 46}" @input="${e => this.updateAc(i, 'coil_overheat_temp', e.target.value)}">
+                        <span class="hint">${ac.coil_overheat_temp ?? 46}°C</span>
+                      </div>
+                    </div>
+                  </details>
                 ` : ''}
                 <div class="form-actions">
                   <button
@@ -716,15 +718,10 @@ class ConfigPage extends LitElement {
                 </div>
                 <div class="field">
                   <label for="blockTemp-${i}" class="field-label">Target Temperature (°C)</label>
-                  <input
-                    id="blockTemp-${i}"
-                    type="number"
-                    .value="${block.temp}"
-                    step="0.5"
-                    min="10"
-                    max="30"
-                    @change="${e => this.updateBlock(i, 'temp', e.target.value)}"
-                  >
+                  <div class="split-line">
+                    <input id="blockTemp-${i}" type="range" .value="${block.temp}" step="0.5" min="14" max="26" @input="${e => this.updateBlock(i, 'temp', e.target.value)}">
+                    <span class="hint">${block.temp}°C</span>
+                  </div>
                 </div>
                 <div class="field">
                   <label for="blockFan-${i}" class="field-label">Fan Speed</label>
