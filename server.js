@@ -32,7 +32,8 @@ const CMD_DEDUP_MS = 10000;                       // Ignore identical service ca
 // Temperature control thresholds (°C)
 const FAST_WARMUP_DELTA = 1.0;                    // Blast max_temp (30°C) when room is >= this much below target
 const FAST_WARMUP_HYSTERESIS = 0.2;               // Exit fast-warmup only once room is within (1.0 - 0.2 = 0.8°C) of target
-const COAST_DELTA = 0.3;                          // Drop to min_temp (17°C) once room is >= this much above target
+const COAST_DELTA = 0.3;                          // Drop to min_temp (17°C) once room is >= this much above target (when outdoor temp is not rising)
+const OUTDOOR_TREND_DELTA = 0.2;                  // Outdoor temp change (°C) required to flip trend up/down (ignores jitter)
 
 // Auto fan speed defaults (can be overridden per AC in UI; ignored if entity has no hz or t2)
 const FAN_HYSTERESIS = 0.2;                       // Buffer (°C) before stepping auto fan down on room-temp demand
@@ -54,6 +55,7 @@ export const state = {
   states: {},
   roomState: {},
   energyState: {},
+  outdoorTrend: null,
   lastScheduleKeys: {},
   pendingFanTimers: {},
   lastCmds: {},
@@ -342,16 +344,48 @@ export function handleNotificationAction(ws, action) {
   }
 }
 
-// Read configured outdoor temperature entity (weather.* or sensor.*) for heartbeat logs
-function getOutdoorTempInfo() {
+// Read numeric outdoor temperature from configured entity (weather.* or sensor.*)
+function getOutdoorTemp() {
   const entityId = state.config.outdoor_temp;
   if (!entityId) {
-    return '';
+    return NaN;
   }
   const entity = state.states[entityId];
   const raw = entityId.startsWith('weather.') ? entity?.attributes?.temperature : entity?.state;
-  const val = Number.parseFloat(raw);
-  return Number.isNaN(val) ? '' : ` outside=${val}°C`;
+  return Number.parseFloat(raw);
+}
+
+// Track outdoor temperature trend ('up' | 'down' | 'flat') using a value deadband (no hardcoded time window)
+export function updateOutdoorTrend() {
+  const val = getOutdoorTemp();
+  if (Number.isNaN(val)) {
+    return state.outdoorTrend?.dir || 'flat';
+  }
+  const prev = state.outdoorTrend;
+  if (!prev) {
+    state.outdoorTrend = { anchor: val, dir: 'flat' };
+    return 'flat';
+  }
+  const delta = Number((val - prev.anchor).toFixed(4));
+  if (delta >= OUTDOOR_TREND_DELTA) {
+    state.outdoorTrend = { anchor: val, dir: 'up' };
+  } else if (delta <= -OUTDOOR_TREND_DELTA) {
+    state.outdoorTrend = { anchor: val, dir: 'down' };
+  } else if ((prev.dir === 'up' && val > prev.anchor) || (prev.dir === 'down' && val < prev.anchor)) {
+    prev.anchor = val;
+  }
+  return state.outdoorTrend.dir;
+}
+
+// Format configured outdoor temperature and trend arrow for heartbeat logs
+function getOutdoorTempInfo() {
+  const val = getOutdoorTemp();
+  if (Number.isNaN(val)) {
+    return '';
+  }
+  const dir = updateOutdoorTrend();
+  const arrow = dir === 'up' ? '↑' : (dir === 'down' ? '↓' : '');
+  return ` outside=${val}°C${arrow}`;
 }
 
 // Read direct power sensor if active (>0W seen), otherwise estimate Watts from cumulative kWh
@@ -482,6 +516,8 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const inFastWarmup = sameTarget && prev.modeTag === 'fast-warmup';
   const warmupThreshold = inFastWarmup ? FAST_WARMUP_DELTA - FAST_WARMUP_HYSTERESIS : FAST_WARMUP_DELTA;
 
+  const coastDelta = updateOutdoorTrend() === 'up' ? 0 : COAST_DELTA;
+
   let nextSetpoint;
   let lastChange;
   let modeTag = 'cruise';
@@ -491,8 +527,8 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     nextSetpoint = maxTemp;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'fast-warmup';
-  } else if (targetMode === 'heat' && (rawRoom >= targetTemp + COAST_DELTA || (isIdle && rawRoom >= targetTemp))) {
-    // Drop to minTemp floor once room is >= 0.3°C above target (or already at/above target while idle)
+  } else if (targetMode === 'heat' && (rawRoom >= targetTemp + coastDelta || (isIdle && rawRoom >= targetTemp))) {
+    // Drop to minTemp floor at target when outdoor temp is rising (or idle), otherwise at target + 0.3°C
     nextSetpoint = minTemp;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'coast';
@@ -1156,6 +1192,7 @@ app.post('/api/config', (req, res) => {
   state.lastScheduleKeys = {};
   state.lastCmds = {};
   state.windowOpenSince = {};
+  state.outdoorTrend = null;
   lastHeartbeatAt = 0;
   rebuildRelevantEntities();
   fs.writeFileSync(DATA_FILE, JSON.stringify(state.config, null, 2));

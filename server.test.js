@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { describeStateChange, getEffectiveTemp, getEffectiveFan, getTargetBlock, getSensorError, getEnergyInfo, handleNotificationAction, saveAwayState, loadAwayState, evaluateLogic, state } from './server.js';
+import { describeStateChange, getEffectiveTemp, getEffectiveFan, getTargetBlock, getSensorError, getEnergyInfo, updateOutdoorTrend, handleNotificationAction, saveAwayState, loadAwayState, evaluateLogic, state } from './server.js';
 
 const AC_ID = 'climate.152832117696006_climate';
 const AC2_ID = 'climate.153931629323181_climate';
@@ -11,6 +11,7 @@ const SENSOR_ID = 'sensor.temp_humid_livingroom_temprature';
 const WINDOW_ID = 'binary_sensor.window_open_sensor_garage';
 const HZ_ID = 'sensor.152832117696006_compressor_frequency';
 const T2_ID = 'sensor.152832117696006_indoor_coil_temperature';
+const OUTDOOR_ID = 'sensor.temp_humid_outside_temprature';
 
 function resetState() {
   for (const timer of Object.values(state.pendingFanTimers)) {
@@ -20,6 +21,7 @@ function resetState() {
   state.lastCmds = {};
   state.roomState = {};
   state.energyState = {};
+  state.outdoorTrend = null;
   state.lastScheduleKeys = {};
   state.offlineSince = {};
   state.offlineNotified = new Set();
@@ -329,6 +331,60 @@ describe('getEffectiveTemp', () => {
     state.states[HZ_ID] = { state: '0' };
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 17);
     assert.equal(state.roomState[AC_ID].modeTag, 'coast');
+  });
+
+  it('coasts at target (0.0°C) when outdoor temp is rising, and keeps +0.3°C buffer when not rising', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    state.config.outdoor_temp = OUTDOOR_ID;
+    state.states[SENSOR_ID].state = '18.01';
+    state.states[AC_ID].attributes.current_temperature = 25.5;
+    state.states[HZ_ID] = { state: '26' };
+
+    // Initial flat outdoor temp -> stays in cruise (needs target + 0.3°C to coast)
+    state.states[OUTDOOR_ID] = { state: '4.4' };
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 22.5);
+    assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+
+    // Outdoor temp rises by >= 0.2°C -> coasts immediately at target (18.01 >= 18.0)
+    state.states[OUTDOOR_ID] = { state: '4.9' };
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 17);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coast');
+
+    // Outdoor temp drops by >= 0.2°C -> restores +0.3°C buffer and resumes cruise
+    state.states[OUTDOOR_ID] = { state: '4.7' };
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 22.5);
+    assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+  });
+});
+
+describe('updateOutdoorTrend', () => {
+  beforeEach(resetState);
+
+  it('tracks rising and falling trends with a 0.2°C deadband regardless of sensor speed', () => {
+    state.config.outdoor_temp = OUTDOOR_ID;
+
+    state.states[OUTDOOR_ID] = { state: '4.4' };
+    assert.equal(updateOutdoorTrend(), 'flat');
+
+    // Tiny +0.1°C wiggle stays flat
+    state.states[OUTDOOR_ID] = { state: '4.5' };
+    assert.equal(updateOutdoorTrend(), 'flat');
+
+    // +0.2°C total rise flips to up
+    state.states[OUTDOOR_ID] = { state: '4.6' };
+    assert.equal(updateOutdoorTrend(), 'up');
+
+    // Continues climbing in small steps (updates peak anchor)
+    state.states[OUTDOOR_ID] = { state: '4.7' };
+    assert.equal(updateOutdoorTrend(), 'up');
+
+    // Small -0.1°C dip from peak stays up
+    state.states[OUTDOOR_ID] = { state: '4.6' };
+    assert.equal(updateOutdoorTrend(), 'up');
+
+    // -0.2°C drop from 4.7 peak flips to down
+    state.states[OUTDOOR_ID] = { state: '4.5' };
+    assert.equal(updateOutdoorTrend(), 'down');
   });
 });
 
