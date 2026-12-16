@@ -38,11 +38,9 @@ const COAST_DELTA = 0.3;                          // Drop to min_temp (17°C) on
 const FAN_HYSTERESIS = 0.2;                       // Buffer (°C) before stepping auto fan down on room-temp demand
 const FAN_HOLD_MINUTES = 5;                       // Minimum time to hold a fan speed before changing again (prevents hunting)
 const DEFAULT_FAN_HIGH_HZ = 40;                   // Default compressor frequency to switch auto fan to HIGH
-const DEFAULT_FAN_HIGH_HZ_RELEASE = 30;           // Default release frequency to keep HIGH fan until dropping below
 const FAN_MED_HZ = 15;                            // Switch auto fan to MEDIUM when compressor frequency reaches this Hz
 const FAN_MED_HZ_RELEASE = 10;                    // Keep MEDIUM fan until compressor drops below this Hz
 const DEFAULT_CEILING_POOL_DELTA = 8;             // Default ceiling intake vs room delta (°C) to force HIGH fan
-const DEFAULT_CEILING_POOL_RELEASE = 6;           // Default release delta (°C) for ceiling-pooling HIGH fan
 const COIL_OVERHEAT_RELEASE_DELTA = 8;            // Hysteresis (°C) below coil_overheat_temp before releasing HIGH fan
 const FAN_RANKS = { low: 0, medium: 1, high: 2 }; // Numeric order used to clamp auto fan to a block's Max Auto Fan
 
@@ -493,8 +491,8 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     nextSetpoint = maxTemp;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'fast-warmup';
-  } else if (targetMode === 'heat' && rawRoom >= targetTemp + COAST_DELTA) {
-    // Drop to minTemp floor once room is at least 0.3°C above target
+  } else if (targetMode === 'heat' && (rawRoom >= targetTemp + COAST_DELTA || (isIdle && rawRoom >= targetTemp))) {
+    // Drop to minTemp floor once room is >= 0.3°C above target (or already at/above target while idle)
     nextSetpoint = minTemp;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'coast';
@@ -578,7 +576,8 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   const rawT2 = rs?.t2 ?? Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
   const rawInternal = rs?.rawInternal ?? Number.parseFloat(state.states[acConfig.entity_id]?.attributes?.current_temperature);
   const hvacAction = state.states[acConfig.entity_id]?.attributes?.hvac_action;
-  const isIdle = rs?.modeTag === 'coast' || hvacAction === 'idle' || (!Number.isNaN(hz) && hz === 0);
+  const demand = targetMode === 'heat' ? targetTemp - rawRoom : rawRoom - targetTemp;
+  const isIdle = rs?.modeTag === 'coast' || (demand <= 0 && (hvacAction === 'idle' || (!Number.isNaN(hz) && hz === 0)));
 
   const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
   const ceilingOn = Number.isNaN(poolDeltaCfg) ? DEFAULT_CEILING_POOL_DELTA : poolDeltaCfg;
@@ -591,8 +590,6 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   const overheatCfg = Number.parseFloat(acConfig.coil_overheat_temp);
   const hasOverheat = !Number.isNaN(overheatCfg) && !Number.isNaN(rawT2);
   const overheatOff = overheatCfg - COIL_OVERHEAT_RELEASE_DELTA;
-
-  const demand = targetMode === 'heat' ? targetTemp - rawRoom : rawRoom - targetTemp;
   const activeHeating = targetMode === 'heat' && (!hvacAction || hvacAction === 'heating') && rawRoom < targetTemp;
   const ceilingGap = activeHeating && !Number.isNaN(rawInternal) ? rawInternal - rawRoom : 0;
 
@@ -664,16 +661,21 @@ export function getTargetBlock(acEntityId, timeStr, dayStr = getLocalDayStr()) {
   return null;
 }
 
-// Shut down active ACs and notify with the given reason
-function shutdownActiveAcs(ws, reason, timeStr, isHeartbeat) {
-  state.lastScheduleKeys = {};
-  state.roomState = {};
-  const activeAcs = state.config.acs
+// Return entity IDs of configured ACs that are currently on
+function getActiveAcs() {
+  return state.config.acs
     .map(ac => ac.entity_id)
     .filter(id => {
       const acState = state.states[id]?.state;
       return acState && !['off', 'unavailable', 'unknown'].includes(acState);
     });
+}
+
+// Shut down active ACs and notify with the given reason
+function shutdownActiveAcs(ws, reason, timeStr, isHeartbeat) {
+  state.lastScheduleKeys = {};
+  state.roomState = {};
+  const activeAcs = getActiveAcs();
 
   if (activeAcs.length > 0) {
     log(`[SHUTDOWN] ${reason} -> turning off ${activeAcs.join(', ')}`);
@@ -744,12 +746,7 @@ function handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat) {
     return false;
   }
 
-  const activeAcs = state.config.acs
-    .map(ac => ac.entity_id)
-    .filter(id => {
-      const acState = state.states[id]?.state;
-      return acState && !['off', 'unavailable', 'unknown'].includes(acState);
-    });
+  const activeAcs = getActiveAcs();
 
   if (activeAcs.length > 0 && (now - state.lastAwayPromptAt) >= AWAY_PROMPT_REPEAT_MINUTES * MINUTE_MS) {
     state.lastAwayPromptAt = now;

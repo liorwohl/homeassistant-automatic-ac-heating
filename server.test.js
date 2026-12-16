@@ -320,6 +320,16 @@ describe('getEffectiveTemp', () => {
     state.states[AC_ID].attributes.current_temperature = 31.5;
     assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '11:40'), 29);
   });
+
+  it('holds minTemp when idle and room is already at or above target (prevents 17 <-> 17.5 chatter)', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '18.01';
+    state.states[AC_ID].attributes.current_temperature = 20.5;
+    state.states[AC_ID].attributes.hvac_action = 'idle';
+    state.states[HZ_ID] = { state: '0' };
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 17);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coast');
+  });
 });
 
 describe('getEffectiveFan', () => {
@@ -434,6 +444,20 @@ describe('getEffectiveFan', () => {
     state.states[SENSOR_ID].state = '24.4';
     getEffectiveTemp(ac, 24, 'cool', '12:00');
     assert.equal(getEffectiveFan(ac, 'auto', 24, 'cool'), 'medium');
+  });
+
+  it('does not drop fan to low on a brief pre-defrost 0 Hz dip while room is still below target', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, coil_overheat_temp: 46 };
+    state.states[SENSOR_ID].state = '17.45';
+    state.states[AC_ID].attributes.current_temperature = 28;
+    state.states[T2_ID] = { state: '46' };
+    getEffectiveTemp(ac, 18, 'heat', '23:00');
+    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'medium'), 'medium');
+
+    // Compressor pauses at 0 Hz / idle right before defrost while room is still 0.55°C below target
+    state.states[HZ_ID] = { state: '0' };
+    state.states[AC_ID].attributes.hvac_action = 'idle';
+    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'medium'), 'medium');
   });
 });
 
