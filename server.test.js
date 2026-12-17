@@ -25,6 +25,7 @@ function resetState() {
   state.lastScheduleKeys = {};
   state.offlineSince = {};
   state.offlineNotified = new Set();
+  state.presetNotified = new Set();
   state.windowOpenSince = {};
   state.awayDecision = null;
   state.lastAwayPromptAt = 0;
@@ -68,13 +69,13 @@ describe('describeStateChange', () => {
     assert.equal(describeStateChange(AC_ID, oldState, newState), null);
   });
 
-  it('reports climate mode, temperature, fan_mode, and preset_mode changes without none->none noise', () => {
-    const oldState = { state: 'heat', attributes: { temperature: 17, fan_mode: 'auto', preset_mode: 'none' } };
-    const newState = { state: 'heat', attributes: { temperature: 18, fan_mode: 'high', preset_mode: 'away' } };
-    assert.equal(describeStateChange(AC_ID, oldState, newState), 'temp 17->18, fan auto->high, preset none->away');
+  it('reports climate mode, temperature, fan_mode, preset_mode, and swing_mode changes without none->none noise', () => {
+    const oldState = { state: 'heat', attributes: { temperature: 17, fan_mode: 'auto', preset_mode: 'none', swing_mode: 'off' } };
+    const newState = { state: 'heat', attributes: { temperature: 18, fan_mode: 'high', preset_mode: 'away', swing_mode: 'vertical' } };
+    assert.equal(describeStateChange(AC_ID, oldState, newState), 'temp 17->18, fan auto->high, preset none->away, swing off->vertical');
 
     const unavail = { state: 'unavailable', attributes: {} };
-    assert.equal(describeStateChange(AC_ID, oldState, unavail), 'mode heat->unavailable, temp 17->none, fan auto->none');
+    assert.equal(describeStateChange(AC_ID, oldState, unavail), 'mode heat->unavailable, temp 17->none, fan auto->none, swing off->none');
   });
 
   it('ignores unchanged non-climate states and reports actual changes', () => {
@@ -333,7 +334,7 @@ describe('getEffectiveTemp', () => {
     assert.equal(state.roomState[AC_ID].modeTag, 'coast');
   });
 
-  it('coasts at target (0.0°C) when outdoor temp is rising, and keeps +0.3°C buffer when not rising', () => {
+  it('coasts at target (0.0°C) when outdoor temp is rising, holds coast until 0.2°C below target, and keeps +0.3°C buffer when not rising', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
     state.config.outdoor_temp = OUTDOOR_ID;
     state.states[SENSOR_ID].state = '18.01';
@@ -350,10 +351,43 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 17);
     assert.equal(state.roomState[AC_ID].modeTag, 'coast');
 
-    // Outdoor temp drops by >= 0.2°C -> restores +0.3°C buffer and resumes cruise
-    state.states[OUTDOOR_ID] = { state: '4.7' };
-    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 22.5);
+    // Slight dip below target (-0.14°C) stays in coast due to 0.2°C exit hysteresis
+    state.states[SENSOR_ID].state = '17.86';
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 17);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coast');
+
+    // Drops >= 0.2°C below target (17.80) -> exits coast back into cruise
+    state.states[SENSOR_ID].state = '17.80';
+    getEffectiveTemp(ac, 18, 'heat', '07:10');
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+
+    // Outdoor temp drops by >= 0.2°C -> +0.3°C buffer active again, so 18.01 stays in cruise
+    state.states[OUTDOOR_ID] = { state: '4.7' };
+    state.states[SENSOR_ID].state = '18.01';
+    getEffectiveTemp(ac, 18, 'heat', '07:10');
+    assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+  });
+
+  it('does not let idle jumpDirect drop setpoint downward below target within rate limit', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '18.55';
+    state.states[AC_ID].attributes.current_temperature = 24.5;
+    state.states[HZ_ID] = { state: '0' };
+    state.states[AC_ID].attributes.hvac_action = 'idle';
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), 17);
+
+    // Exits coast when room drops >= 0.2°C below target: jumps up directly
+    state.roomState[AC_ID].lastTick = Date.now() - 4 * 60000;
+    state.states[SENSOR_ID].state = '18.25';
+    state.states[AC_ID].attributes.current_temperature = 23.5;
+    const woke = getEffectiveTemp(ac, 18.5, 'heat', '08:30');
+    assert.ok(woke > 17);
+
+    // 2 minutes later, still idle while acTemp cools -> must NOT bypass 5-min rate limit to step down
+    state.roomState[AC_ID].lastTick = Date.now() - 2 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 2 * 60000;
+    state.states[AC_ID].attributes.current_temperature = 21.0;
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), woke);
   });
 });
 
@@ -514,6 +548,28 @@ describe('getEffectiveFan', () => {
     state.states[HZ_ID] = { state: '0' };
     state.states[AC_ID].attributes.hvac_action = 'idle';
     assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'medium'), 'medium');
+  });
+
+  it('ignores brief >=40 Hz compressor startup surge for 2 minutes after waking from 0 Hz', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30 };
+    state.states[SENSOR_ID].state = '18.25';
+    state.states[AC_ID].attributes.current_temperature = 22;
+    state.states[AC_ID].attributes.hvac_action = 'idle';
+    state.states[HZ_ID] = { state: '0' };
+    getEffectiveTemp(ac, 18.5, 'heat', '08:30');
+    assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat'), 'low');
+
+    // 1 minute later: compressor starts with brief 48 Hz surge -> steps to medium, not high
+    state.roomState[AC_ID].lastZeroHzAt = Date.now() - 60000;
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
+    state.states[AC_ID].attributes.hvac_action = 'heating';
+    state.states[HZ_ID] = { state: '48' };
+    assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat'), 'medium');
+
+    // After 2+ minutes sustained >=40 Hz and hold expires -> steps to high
+    state.roomState[AC_ID].lastZeroHzAt = Date.now() - 3 * 60000;
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
+    assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat'), 'high');
   });
 });
 
@@ -843,8 +899,28 @@ describe('evaluateLogic', () => {
     assert.equal(sent.filter(m => m.domain === 'switch' && m.service === 'turn_off').length, 1);
   });
 
-  it('auto-clears Away preset and frost_protect switch if active while heating', () => {
-    state.states[AC_ID].attributes.preset_mode = 'away';
+  it('omits hvac_mode on same-mode set_temperature tweaks and includes it when switching modes', () => {
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    // Already in 'heat' mode: temp 17->19 should NOT include hvac_mode
+    evaluateLogic(fakeWs);
+    const sameModeCall = sent.find(m => m.domain === 'climate' && m.service === 'set_temperature');
+    assert.ok(sameModeCall);
+    assert.deepEqual(sameModeCall.service_data, { temperature: 19 });
+
+    // Turning on from 'off' mode: MUST include hvac_mode
+    sent.length = 0;
+    state.lastCmds = {};
+    state.states[AC_ID].state = 'off';
+    evaluateLogic(fakeWs);
+    const modeSwitchCall = sent.find(m => m.domain === 'climate' && m.service === 'set_temperature');
+    assert.ok(modeSwitchCall);
+    assert.deepEqual(modeSwitchCall.service_data, { temperature: 19, hvac_mode: 'heat' });
+  });
+
+  it('auto-clears any non-none preset (sleep/away) and frost_protect switch, and notifies once per glitch to reset flaps', () => {
+    state.states[AC_ID].attributes.preset_mode = 'sleep';
     state.states['switch.152832117696006_frost_protect'] = { state: 'on' };
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
@@ -856,5 +932,51 @@ describe('evaluateLogic', () => {
     assert.equal(presetCall.service_data.preset_mode, 'none');
     const frostCall = sent.find(m => m.domain === 'switch' && m.service === 'turn_off' && m.target.entity_id.includes('switch.152832117696006_frost_protect'));
     assert.ok(frostCall, 'expected frost_protect switch.turn_off call');
+
+    const flapAlerts1 = sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('Action needed: Livingroom AC flaps'));
+    assert.equal(flapAlerts1.length, 1);
+    assert.match(flapAlerts1[0].service_data.message, /You need to use the remote to point the flaps back down.*"sleep" preset \(preset was auto-cleared\)/);
+
+    // Second tick while still stuck in sleep: does not re-notify
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    const flapAlerts2 = sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('Action needed: Livingroom AC flaps'));
+    assert.equal(flapAlerts2.length, 1);
+
+    // Clears to none, then glitches again later into 'away' -> notifies again
+    state.states[AC_ID].attributes.preset_mode = 'none';
+    evaluateLogic(fakeWs);
+    state.lastCmds = {};
+    state.states[AC_ID].attributes.preset_mode = 'away';
+    evaluateLogic(fakeWs);
+    const flapAlerts3 = sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('Action needed: Livingroom AC flaps'));
+    assert.equal(flapAlerts3.length, 2);
+  });
+
+  it('enforces swing_mode off when block swing is false/omitted and vertical when block swing is true', () => {
+    state.states[AC_ID].attributes.temperature = 19;
+    state.states[AC_ID].attributes.fan_mode = 'medium';
+    state.states[AC_ID].attributes.swing_mode = 'vertical';
+    state.states[AC_ID].attributes.swing_modes = ['off', 'vertical'];
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'heat', fan: 'auto', swing: false }];
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    // Glitch turned swing on while block has swing=false -> forces swing_mode off
+    evaluateLogic(fakeWs);
+    const swingOff = sent.find(m => m.domain === 'climate' && m.service === 'set_swing_mode');
+    assert.ok(swingOff, 'expected set_swing_mode off');
+    assert.equal(swingOff.service_data.swing_mode, 'off');
+
+    // Block enables swing=true while AC swing is off -> forces swing_mode vertical
+    sent.length = 0;
+    state.lastCmds = {};
+    state.states[AC_ID].attributes.swing_mode = 'off';
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'heat', fan: 'auto', swing: true }];
+    evaluateLogic(fakeWs);
+    const swingOn = sent.find(m => m.domain === 'climate' && m.service === 'set_swing_mode');
+    assert.ok(swingOn, 'expected set_swing_mode vertical');
+    assert.equal(swingOn.service_data.swing_mode, 'vertical');
   });
 });

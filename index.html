@@ -372,7 +372,7 @@
         }
 
         addBlock() {
-          this.config.schedule = [...this.config.schedule, { time: '07:00', ac: 'all', temp: 22, mode: 'heat', fan: 'auto', max_fan: 'high', days: [...ALL_DAYS], led: true }];
+          this.config.schedule = [...this.config.schedule, { time: '07:00', ac: 'all', temp: 22, mode: 'heat', fan: 'auto', max_fan: 'high', days: [...ALL_DAYS], led: true, swing: false }];
           this.requestUpdate();
         }
 
@@ -797,6 +797,13 @@
                           .checked="${block.led !== false}"
                           @change="${e => this.updateBlock(i, 'led', e.target.checked)}"
                         > LED
+                      </label>
+                      <label class="checkbox-field" title="Toggle AC Vertical Swing">
+                        <input
+                          type="checkbox"
+                          .checked="${Boolean(block.swing)}"
+                          @change="${e => this.updateBlock(i, 'swing', e.target.checked)}"
+                        > Swing
                       </label>
                       <div class="form-actions">
                         <button type="button" class="delete-button" @click="${() => this.removeBlock(i)}"><i class="icon">🗑️</i> Delete</button>
