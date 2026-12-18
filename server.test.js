@@ -18,6 +18,10 @@ function resetState() {
     clearTimeout(timer);
   }
   state.pendingFanTimers = {};
+  for (const timer of Object.values(state.pendingSwingTimers)) {
+    clearTimeout(timer);
+  }
+  state.pendingSwingTimers = {};
   state.lastCmds = {};
   state.roomState = {};
   state.energyState = {};
@@ -219,11 +223,24 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 33, 'heat', '05:00'), 30);
   });
 
-  it('falls back to clamped targetTemp when internal AC sensor reports an out-of-range glitch (e.g. 59°C)', () => {
+  it('falls back to clamped targetTemp on cold start when internal AC sensor reports an out-of-range glitch (e.g. 59°C)', () => {
     state.states[AC_ID].attributes.current_temperature = 59;
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 3 };
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '09:30'), 17);
     assert.equal(state.roomState[AC_ID], undefined);
+  });
+
+  it('holds previous setpoint on transient out-of-range internal AC sensor glitch (e.g. 59°C) while already running', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '17.64';
+    state.states[AC_ID].attributes.current_temperature = 25.5;
+    const steady = getEffectiveTemp(ac, 18, 'heat', '23:00');
+    assert.equal(steady, 24);
+
+    // Midea LAN glitch sends internal=59°C -> holds 24°C instead of slamming down to 18°C
+    state.states[AC_ID].attributes.current_temperature = 59;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '23:00'), 24);
+    assert.equal(state.roomState[AC_ID].internal, 25.5);
   });
 
   it('holds setpoint in cruise on any fan speed when coil is saturated, and only blocks fast-warmup when fan is capped', () => {
@@ -978,5 +995,48 @@ describe('evaluateLogic', () => {
     const swingOn = sent.find(m => m.domain === 'climate' && m.service === 'set_swing_mode');
     assert.ok(swingOn, 'expected set_swing_mode vertical');
     assert.equal(swingOn.service_data.swing_mode, 'vertical');
+  });
+
+  it('staggers set_swing_mode when set_temperature is sent in the same tick and clears timer once temp matches', () => {
+    state.states[AC_ID].attributes.temperature = 17;
+    state.states[AC_ID].attributes.fan_mode = 'medium';
+    state.states[AC_ID].attributes.swing_mode = 'horizontal';
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'heat', fan: 'auto', swing: false }];
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    // First call: both temp (17->19) and swing (horizontal->off) change -> swing is staggered
+    evaluateLogic(fakeWs);
+    assert.ok(state.pendingSwingTimers[AC_ID], 'expected staggered swing timer');
+    assert.equal(sent.filter(m => m.service === 'set_swing_mode').length, 0);
+
+    // Temp updates in HA before timer fires -> second call sends swing immediately and clears timer
+    state.states[AC_ID].attributes.temperature = 19;
+    evaluateLogic(fakeWs);
+    assert.equal(state.pendingSwingTimers[AC_ID], undefined);
+    const swingCalls = sent.filter(m => m.domain === 'climate' && m.service === 'set_swing_mode');
+    assert.equal(swingCalls.length, 1);
+    assert.equal(swingCalls[0].service_data.swing_mode, 'off');
+  });
+
+  it('sends screen_display LED once on quiet schedule change (temp/fan/swing already match) and never retries', () => {
+    state.states[AC_ID].attributes.temperature = 19;
+    state.states[AC_ID].attributes.fan_mode = 'medium';
+    state.states[AC_ID].attributes.swing_mode = 'off';
+    state.states['switch.152832117696006_screen_display'] = { state: 'on' };
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 17, mode: 'heat', fan: 'auto', led: false, swing: false }];
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    // Quiet schedule transition: temp/fan/swing all match, LED still fires once
+    evaluateLogic(fakeWs);
+    assert.equal(sent.filter(m => m.domain === 'switch' && m.service === 'turn_off').length, 1);
+
+    // Next tick: AC ignored LED (still 'on') -> NOT retried
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(sent.filter(m => m.domain === 'switch' && m.service === 'turn_off').length, 1);
   });
 });

@@ -60,6 +60,7 @@ export const state = {
   outdoorTrend: null,
   lastScheduleKeys: {},
   pendingFanTimers: {},
+  pendingSwingTimers: {},
   lastCmds: {},
   offlineSince: {},
   offlineNotified: new Set(), // Memory tracker to prevent offline notification spam every 60 seconds
@@ -488,10 +489,17 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     return clampedTarget;
   }
 
+  const prev = state.roomState[acConfig.entity_id];
+  const sameTarget = Boolean(prev && prev.targetTemp === targetTemp && prev.targetMode === targetMode);
+
   const attributes = state.states[acConfig.entity_id]?.attributes;
   const rawRoom = Number.parseFloat(state.states[acConfig.temp_sensor]?.state);
   const rawInternal = Number.parseFloat(attributes?.current_temperature);
   if (Number.isNaN(rawRoom) || Number.isNaN(rawInternal) || rawInternal < 5 || rawInternal > 40) {
+    if (!Number.isNaN(rawRoom) && sameTarget) {
+      log(`[HOLD] ${acConfig.entity_id}: glitchy internal temp (${rawInternal}°C), holding ${prev.setpoint}°C`);
+      return prev.setpoint;
+    }
     log(`[FALLBACK] ${acConfig.entity_id}: invalid temp reading (room=${rawRoom}, internal=${rawInternal}), using ${clampedTarget}°C`);
     return clampedTarget;
   }
@@ -500,8 +508,6 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const rawT2 = Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
 
   const now = Date.now();
-  const prev = state.roomState[acConfig.entity_id];
-  const sameTarget = Boolean(prev && prev.targetTemp === targetTemp && prev.targetMode === targetMode);
 
   // Hold setpoint during defrost (explicit hvac_action, T2 < 15°C, or >=4°C intake / >=8°C T2 drop while compressor is running)
   const hz = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
@@ -957,6 +963,10 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   const scheduleChanged = scheduleKey !== state.lastScheduleKeys[ac.entity_id];
   state.lastScheduleKeys[ac.entity_id] = scheduleKey;
 
+  if (scheduleChanged) {
+    actions.led.push({ entity_id: ac.entity_id, led: targetLed });
+  }
+
   if (!tempMismatch && !fanMismatch && !swingMismatch) {
     if (isHeartbeat) {
       log(`[OK] ${ac.entity_id}: ${s.state} ${currentTemp}°C fan=${s.attributes.fan_mode} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
@@ -977,13 +987,12 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
     actions.fan.push({ entity_id: ac.entity_id, fan: effectiveFan });
   }
   if (swingMismatch) {
-    if (!isDuplicateCmd('climate', 'set_swing_mode', [ac.entity_id], { swing_mode: desiredSwing })) {
+    if (!state.pendingSwingTimers[ac.entity_id] && !isDuplicateCmd('climate', 'set_swing_mode', [ac.entity_id], { swing_mode: desiredSwing })) {
       log(`[DECISION] ${ac.entity_id}: swing ${s.attributes.swing_mode} -> ${desiredSwing} (block ${target.time})`);
     }
     actions.swing.push({ entity_id: ac.entity_id, swing: desiredSwing });
   }
-  if ((tempMismatch || fanMismatch || swingMismatch) && scheduleChanged) {
-    actions.led.push({ entity_id: ac.entity_id, led: targetLed });
+  if (scheduleChanged) {
     actions.notify.push({ entity_id: ac.entity_id, target });
   }
 }
@@ -1019,10 +1028,15 @@ function dispatchActions(ws, actions, timeStr) {
     }
   }
 
+  const ledToSend = actions.led.filter(({ entity_id, led }) => {
+    const ledState = state.states[`${getBaseSwitchId(entity_id)}_screen_display`]?.state;
+    return Boolean(ledState && ledState !== (led ? 'on' : 'off'));
+  });
   const allUpdateIds = [...new Set([
     ...actions.temp.map(a => a.entity_id),
     ...actions.fan.map(a => a.entity_id),
-    ...actions.swing.map(a => a.entity_id)
+    ...actions.swing.map(a => a.entity_id),
+    ...ledToSend.map(a => a.entity_id)
   ])];
   if (allUpdateIds.length > 0) {
     ensureSilent(ws, allUpdateIds);
@@ -1054,19 +1068,34 @@ function dispatchActions(ws, actions, timeStr) {
       }
     }
 
-    // Command 3: Swing Mode (enforced on every tick so glitches get cleared immediately)
+    // Command 3: Swing Mode (staggered when temp/fan are also sent so Midea frames don't overwrite each other)
+    const fanUpdateSet = new Set(actions.fan.map(a => a.entity_id));
     for (const { entity_id, swing } of actions.swing) {
-      callService(ws, 'climate', 'set_swing_mode', [entity_id], { swing_mode: swing });
+      if (state.pendingSwingTimers[entity_id]) {
+        clearTimeout(state.pendingSwingTimers[entity_id]);
+        delete state.pendingSwingTimers[entity_id];
+      }
+      const sendSwing = () => {
+        delete state.pendingSwingTimers[entity_id];
+        const s = state.states[entity_id];
+        if (s && s.state !== 'off' && s.attributes?.swing_mode !== swing) {
+          callService(ws, 'climate', 'set_swing_mode', [entity_id], { swing_mode: swing });
+        }
+      };
+      const delayMs = tempUpdateSet.has(entity_id)
+        ? (fanUpdateSet.has(entity_id) ? 6000 : 3000)
+        : (fanUpdateSet.has(entity_id) ? 3000 : 0);
+      if (delayMs > 0) {
+        state.pendingSwingTimers[entity_id] = setTimeout(sendSwing, delayMs);
+        state.pendingSwingTimers[entity_id].unref();
+      } else {
+        sendSwing();
+      }
     }
 
-    // Command 4: Display LED (fire-once alongside schedule/mode transitions; never retried on ticks)
-    for (const { entity_id, led } of actions.led) {
-      const ledSwitchId = `${getBaseSwitchId(entity_id)}_screen_display`;
-      const ledState = state.states[ledSwitchId]?.state;
-      const desiredState = led ? 'on' : 'off';
-      if (ledState && ledState !== desiredState) {
-        callService(ws, 'switch', led ? 'turn_on' : 'turn_off', [ledSwitchId]);
-      }
+    // Command 4: Display LED (fire-once on schedule/mode transitions; never retried on ticks)
+    for (const { entity_id, led } of ledToSend) {
+      callService(ws, 'switch', led ? 'turn_on' : 'turn_off', [`${getBaseSwitchId(entity_id)}_screen_display`]);
     }
 
     // Notify on any schedule or mode transition (skipping silent dynamic temp tweaks)
