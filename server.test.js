@@ -363,7 +363,7 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 22.5);
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
 
-    // Outdoor temp rises by >= 0.2°C -> coasts immediately at target (18.01 >= 18.0)
+    // Outdoor temp rises by >= 0.5°C -> coasts immediately at target (18.01 >= 18.0)
     state.states[OUTDOOR_ID] = { state: '4.9' };
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 17);
     assert.equal(state.roomState[AC_ID].modeTag, 'coast');
@@ -378,8 +378,8 @@ describe('getEffectiveTemp', () => {
     getEffectiveTemp(ac, 18, 'heat', '07:10');
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
 
-    // Outdoor temp drops by >= 0.2°C -> +0.3°C buffer active again, so 18.01 stays in cruise
-    state.states[OUTDOOR_ID] = { state: '4.7' };
+    // Outdoor temp drops by >= 0.5°C -> +0.3°C buffer active again, so 18.01 stays in cruise
+    state.states[OUTDOOR_ID] = { state: '4.4' };
     state.states[SENSOR_ID].state = '18.01';
     getEffectiveTemp(ac, 18, 'heat', '07:10');
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
@@ -406,35 +406,54 @@ describe('getEffectiveTemp', () => {
     state.states[AC_ID].attributes.current_temperature = 21.0;
     assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), woke);
   });
+
+  it('applies a 0.35°C deadband in cruise so small desired drifts do not ping-pong the setpoint', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '17.71';
+    state.states[AC_ID].attributes.current_temperature = 24.0;
+    // error=0.29 (<0.4 taper) -> effMult=5*(0.29/0.4)=3.625 -> desired = 24.0 - 3 + 0.29*3.625 = 22.05 -> 22.0°C
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '23:00'), 22);
+
+    // 10 minutes later, acTemp nudges to 24.5 (gap 6.79°C < 8°C coil-hold) -> smoothed internal=24.25 -> desired=22.30 (+0.30°C < 0.35°C deadband) -> holds 22.0°C
+    state.roomState[AC_ID].lastTick = Date.now() - 10 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 10 * 60000;
+    state.states[AC_ID].attributes.current_temperature = 24.5;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '23:00'), 22);
+
+    // 20 minutes later, acTemp stays at 24.5 -> smoothed internal=24.5 -> desired=22.55 (+0.55°C >= 0.35°C) -> steps to 22.5°C
+    state.roomState[AC_ID].lastTick = Date.now() - 20 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 20 * 60000;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '23:00'), 22.5);
+  });
 });
 
 describe('updateOutdoorTrend', () => {
   beforeEach(resetState);
 
-  it('tracks rising and falling trends with a 0.2°C deadband regardless of sensor speed', () => {
+  it('tracks rising and falling trends with a 0.5°C deadband regardless of sensor speed', () => {
     state.config.outdoor_temp = OUTDOOR_ID;
 
     state.states[OUTDOOR_ID] = { state: '4.4' };
     assert.equal(updateOutdoorTrend(), 'flat');
 
-    // Tiny +0.1°C wiggle stays flat
-    state.states[OUTDOOR_ID] = { state: '4.5' };
+    // Small +0.4°C wiggle stays flat
+    state.states[OUTDOOR_ID] = { state: '4.8' };
     assert.equal(updateOutdoorTrend(), 'flat');
 
-    // +0.2°C total rise flips to up
-    state.states[OUTDOOR_ID] = { state: '4.6' };
+    // +0.5°C total rise flips to up
+    state.states[OUTDOOR_ID] = { state: '4.9' };
     assert.equal(updateOutdoorTrend(), 'up');
 
     // Continues climbing in small steps (updates peak anchor)
+    state.states[OUTDOOR_ID] = { state: '5.1' };
+    assert.equal(updateOutdoorTrend(), 'up');
+
+    // Small -0.4°C dip from peak stays up
     state.states[OUTDOOR_ID] = { state: '4.7' };
     assert.equal(updateOutdoorTrend(), 'up');
 
-    // Small -0.1°C dip from peak stays up
+    // -0.5°C drop from 5.1 peak flips to down
     state.states[OUTDOOR_ID] = { state: '4.6' };
-    assert.equal(updateOutdoorTrend(), 'up');
-
-    // -0.2°C drop from 4.7 peak flips to down
-    state.states[OUTDOOR_ID] = { state: '4.5' };
     assert.equal(updateOutdoorTrend(), 'down');
   });
 });

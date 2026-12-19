@@ -34,7 +34,8 @@ const FAST_WARMUP_DELTA = 1.0;                    // Blast max_temp (30°C) when
 const FAST_WARMUP_HYSTERESIS = 0.2;               // Exit fast-warmup only once room is within (1.0 - 0.2 = 0.8°C) of target
 const COAST_DELTA = 0.3;                          // Drop to min_temp (17°C) once room is >= this much above target (when outdoor temp is not rising)
 const COAST_HYSTERESIS = 0.2;                     // Exit coast only once room drops this much below target (prevents short-cycling)
-const OUTDOOR_TREND_DELTA = 0.2;                  // Outdoor temp change (°C) required to flip trend up/down (ignores jitter)
+const OUTDOOR_TREND_DELTA = 0.5;                  // Outdoor temp change (°C) required to flip trend up/down (ignores jitter)
+const CRUISE_DEADBAND_RATIO = 0.7;                // Require desired setpoint to move >= 0.7 * step (0.35°C) before stepping in cruise
 
 // Auto fan speed defaults (can be overridden per AC in UI; ignored if entity has no hz or t2)
 const FAN_HYSTERESIS = 0.2;                       // Buffer (°C) before stepping auto fan down on room-temp demand
@@ -576,11 +577,12 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       lastChange = nextSetpoint !== prev?.setpoint ? now : (prev?.lastChange ?? now);
     } else {
       const minSinceChange = Math.max(0, (now - prev.lastChange) / MINUTE_MS);
-      if (minSinceChange < RATE_LIMIT_MINUTES) {
+      const diff = desired - prev.setpoint;
+      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO) {
         nextSetpoint = prev.setpoint;
         lastChange = prev.lastChange;
       } else {
-        const delta = Math.max(-step, Math.min(step, desired - prev.setpoint));
+        const delta = Math.max(-step, Math.min(step, diff));
         nextSetpoint = Number((Math.round((prev.setpoint + delta) / step) * step).toFixed(1));
         lastChange = nextSetpoint !== prev.setpoint ? now : prev.lastChange;
       }
