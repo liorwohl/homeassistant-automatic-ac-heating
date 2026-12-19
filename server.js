@@ -493,7 +493,8 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const prev = state.roomState[acConfig.entity_id];
   const sameTarget = Boolean(prev && prev.targetTemp === targetTemp && prev.targetMode === targetMode);
 
-  const attributes = state.states[acConfig.entity_id]?.attributes;
+  const acState = state.states[acConfig.entity_id];
+  const attributes = acState?.attributes;
   const rawRoom = Number.parseFloat(state.states[acConfig.temp_sensor]?.state);
   const rawInternal = Number.parseFloat(attributes?.current_temperature);
   if (Number.isNaN(rawRoom) || Number.isNaN(rawInternal) || rawInternal < 5 || rawInternal > 40) {
@@ -528,15 +529,26 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     return prev.setpoint;
   }
 
-  // Smooth room and internal AC temps over a 20-minute window
-  const dtMin = sameTarget ? Math.max(0, (now - prev.lastTick) / MINUTE_MS) : 0;
-  const alpha = sameTarget ? Math.min(1, dtMin / 20) : 1;
-  const room = sameTarget ? prev.room + alpha * (rawRoom - prev.room) : rawRoom;
-  const internal = sameTarget ? prev.internal + alpha * (rawInternal - prev.internal) : rawInternal;
+  const coastDelta = updateOutdoorTrend() === 'up' ? 0 : COAST_DELTA;
+  const inCoast = sameTarget && prev.modeTag === 'coast';
+  const shouldCoast = inCoast
+    ? rawRoom > targetTemp - COAST_HYSTERESIS
+    : (rawRoom >= targetTemp + coastDelta || (isIdle && rawRoom >= targetTemp));
+  const wakingFromCoast = targetMode === 'heat' && inCoast && !shouldCoast;
 
   const step = Number.parseFloat(attributes?.target_temp_step) || 0.5;
   const heatOffset = targetMode === 'heat' ? (Number.parseFloat(acConfig.heat_offset) || 0) : 0;
   const tempMultiplier = Number.parseFloat(acConfig.temp_multiplier) || 1;
+
+  // Smooth room and internal AC temps over a 20-minute window (on coast wake-up, drop stale coast history and seed running ceiling pocket)
+  const dtMin = sameTarget ? Math.max(0, (now - prev.lastTick) / MINUTE_MS) : 0;
+  const alpha = sameTarget ? Math.min(1, dtMin / 20) : 1;
+  const room = (!sameTarget || wakingFromCoast) ? rawRoom : prev.room + alpha * (rawRoom - prev.room);
+  let internal = (!sameTarget || wakingFromCoast) ? rawInternal : prev.internal + alpha * (rawInternal - prev.internal);
+  if (wakingFromCoast && heatOffset < 0) {
+    internal = rawInternal - heatOffset;
+  }
+
   const rawError = targetTemp - rawRoom;
   const error = targetTemp - room;
   const nearTargetTaper = 0.4;
@@ -547,11 +559,12 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const inFastWarmup = sameTarget && prev.modeTag === 'fast-warmup';
   const warmupThreshold = inFastWarmup ? FAST_WARMUP_DELTA - FAST_WARMUP_HYSTERESIS : FAST_WARMUP_DELTA;
 
-  const coastDelta = updateOutdoorTrend() === 'up' ? 0 : COAST_DELTA;
-  const inCoast = sameTarget && prev.modeTag === 'coast';
-  const shouldCoast = inCoast
-    ? rawRoom > targetTemp - COAST_HYSTERESIS
-    : (rawRoom >= targetTemp + coastDelta || (isIdle && rawRoom >= targetTemp));
+  const currentSetpoint = Number.parseFloat(attributes?.temperature);
+  const resumingActive = !prev
+    && acState?.state === targetMode
+    && !Number.isNaN(currentSetpoint)
+    && currentSetpoint > minTemp
+    && currentSetpoint < maxTemp;
 
   let nextSetpoint;
   let lastChange;
@@ -568,41 +581,47 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'coast';
   } else {
-    // Cruise band: adjust relative to smoothed AC temp, max 0.5°C per 5 minutes
+    // Cruise band: adjust relative to smoothed AC temp, max 0.5°C per 5 minutes (also rate-limit from current setpoint on restart)
     const desired = Math.min(maxTemp, Math.max(minTemp, internal + heatOffset + error * effectiveMultiplier));
 
-    const jumpDirect = !sameTarget || prev.modeTag === 'fast-warmup' || prev.modeTag === 'coast' || (isIdle && prev.modeTag === 'cruise' && desired > prev.setpoint);
+    const jumpDirect = (!sameTarget && !resumingActive)
+      || prev?.modeTag === 'fast-warmup'
+      || prev?.modeTag === 'coast'
+      || (isIdle && prev?.modeTag === 'cruise' && desired > prev.setpoint);
     if (jumpDirect) {
       nextSetpoint = Number((Math.round(desired / step) * step).toFixed(1));
       lastChange = nextSetpoint !== prev?.setpoint ? now : (prev?.lastChange ?? now);
     } else {
-      const minSinceChange = Math.max(0, (now - prev.lastChange) / MINUTE_MS);
-      const diff = desired - prev.setpoint;
+      const baseSetpoint = resumingActive ? currentSetpoint : prev.setpoint;
+      const minSinceChange = resumingActive ? RATE_LIMIT_MINUTES : Math.max(0, (now - prev.lastChange) / MINUTE_MS);
+      const diff = desired - baseSetpoint;
       if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO) {
-        nextSetpoint = prev.setpoint;
-        lastChange = prev.lastChange;
+        nextSetpoint = baseSetpoint;
+        lastChange = resumingActive ? 0 : prev.lastChange;
       } else {
         const delta = Math.max(-step, Math.min(step, diff));
-        nextSetpoint = Number((Math.round((prev.setpoint + delta) / step) * step).toFixed(1));
-        lastChange = nextSetpoint !== prev.setpoint ? now : prev.lastChange;
+        nextSetpoint = Number((Math.round((baseSetpoint + delta) / step) * step).toFixed(1));
+        lastChange = nextSetpoint !== baseSetpoint ? now : (resumingActive ? 0 : prev.lastChange);
       }
     }
   }
 
   // Block upward setpoint steps when coil/ceiling is saturated (also blocks fast-warmup when auto fan is capped)
   const fanCapped = targetFan === 'auto' && (FAN_RANKS[maxFan] ?? FAN_RANKS.high) < FAN_RANKS.high;
-  if (targetMode === 'heat' && sameTarget && modeTag !== 'coast') {
+  if (targetMode === 'heat' && (sameTarget || resumingActive) && modeTag !== 'coast') {
+    const holdSetpoint = resumingActive ? currentSetpoint : prev.setpoint;
+    const holdLastChange = resumingActive ? 0 : prev.lastChange;
     const overheatCfg = Number.parseFloat(acConfig.coil_overheat_temp);
     const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
     const ceilingOn = Number.isNaN(poolDeltaCfg) ? DEFAULT_CEILING_POOL_DELTA : poolDeltaCfg;
     const isSaturated = !Number.isNaN(overheatCfg) && !Number.isNaN(rawT2)
-      ? (prev.modeTag === 'coil-hold' ? rawT2 >= overheatCfg - 4 : rawT2 >= overheatCfg)
-      : (prev.modeTag === 'coil-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn);
+      ? (prev?.modeTag === 'coil-hold' ? rawT2 >= overheatCfg - 4 : rawT2 >= overheatCfg)
+      : (prev?.modeTag === 'coil-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn);
 
-    const blockStep = modeTag === 'fast-warmup' ? fanCapped : nextSetpoint >= prev.setpoint;
+    const blockStep = modeTag === 'fast-warmup' ? fanCapped : nextSetpoint >= holdSetpoint;
     if (isSaturated && blockStep) {
-      nextSetpoint = prev.setpoint;
-      lastChange = prev.lastChange;
+      nextSetpoint = holdSetpoint;
+      lastChange = holdLastChange;
       modeTag = 'coil-hold';
     }
   }
