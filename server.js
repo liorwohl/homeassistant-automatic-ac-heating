@@ -25,7 +25,6 @@ const RATE_LIMIT_MINUTES = 5;                     // Wait at least this long bet
 const HEARTBEAT_MINUTES = 15;                     // How often to print a full status summary to the logs
 const OFFLINE_DEBOUNCE_MINUTES = 5;               // Wait this long before alerting that an AC is offline
 const WINDOW_DEBOUNCE_MINUTES = 3;                // Window must stay open this long before turning off ACs
-const AWAY_PROMPT_REPEAT_MINUTES = 20;            // Re-send the "house empty" notification every X minutes until answered
 const AWAY_PROMPT_TAG = 'ac_away_prompt';         // Notification ID so the prompt can be replaced/cleared cleanly
 const CMD_DEDUP_MS = 10000;                       // Ignore identical service calls within this window (prevents double-fires)
 
@@ -317,25 +316,20 @@ function ensureSilent(ws, acEntityIds) {
   }
 }
 
-// Send an urgent, high-visibility actionable notification asking whether to turn off the ACs
+// Send a persistent actionable notification once when the house empties asking whether to turn off the ACs
 function sendAwayPrompt(ws, timeStr) {
   log(`[AWAY] House empty — asking whether to turn off ACs (${timeStr})`);
   callService(ws, 'notify', 'notify', null, {
-    title: `🚨 Left the house — AC is still ON (${timeStr})`,
+    title: `🏠 Left the house — AC is still ON (${timeStr})`,
     message: 'Out for 24+ hours? Tap a button (defaults to keeping AC ON).',
     data: {
       tag: AWAY_PROMPT_TAG,
-      ttl: 0,
-      priority: 'high',
-      importance: 'high',
-      channel: 'ac_away_urgent',
+      channel: 'ac_away',
+      importance: 'default',
       persistent: true,
       sticky: true,
-      color: '#ff3b30',
-      ledColor: 'red',
-      vibrationPattern: '100, 1000, 100, 1000, 100',
-      notification_icon: 'mdi:home-alert',
-      'interruption-level': 'time-sensitive',
+      color: '#ff9800',
+      notification_icon: 'mdi:home-thermometer-outline',
       actions: [
         { action: 'AC_AWAY_OFF', title: 'Yes, turn OFF' },
         { action: 'AC_AWAY_KEEP', title: 'No, keep ON' }
@@ -552,8 +546,8 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const rawError = targetTemp - rawRoom;
   const error = targetTemp - room;
   const nearTargetTaper = 0.4;
-  const effectiveMultiplier = (rawError > 0 && rawError < nearTargetTaper)
-    ? tempMultiplier * (rawError / nearTargetTaper)
+  const effectiveMultiplier = error > 0
+    ? tempMultiplier * Math.max(0, Math.min(1, rawError / nearTargetTaper))
     : tempMultiplier;
 
   const inFastWarmup = sameTarget && prev.modeTag === 'fast-warmup';
@@ -678,7 +672,7 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
 
   const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
   const ceilingOn = Number.isNaN(poolDeltaCfg) ? DEFAULT_CEILING_POOL_DELTA : poolDeltaCfg;
-  const ceilingOff = ceilingOn - 2;
+  const ceilingOff = ceilingOn - 3;
 
   const highHzCfg = Number.parseFloat(acConfig.fan_high_hz);
   const highHzOn = Number.isNaN(highHzCfg) ? DEFAULT_FAN_HIGH_HZ : highHzCfg;
@@ -834,7 +828,7 @@ function handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat) {
     return false;
   }
 
-  // House is empty: act on user's decision, or prompt every 20 minutes while keeping AC on by default
+  // House is empty: act on user's decision, or prompt once while keeping AC on by default
   if (state.awayDecision === 'off') {
     shutdownActiveAcs(ws, `House is empty (zone=${zoneCount}, guest=${isGuest})`, timeStr, isHeartbeat);
     return true;
@@ -846,7 +840,7 @@ function handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat) {
 
   const activeAcs = getActiveAcs();
 
-  if (activeAcs.length > 0 && (now - state.lastAwayPromptAt) >= AWAY_PROMPT_REPEAT_MINUTES * MINUTE_MS) {
+  if (activeAcs.length > 0 && state.lastAwayPromptAt === 0) {
     state.lastAwayPromptAt = now;
     saveAwayState();
     sendAwayPrompt(ws, timeStr);

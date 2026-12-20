@@ -348,6 +348,21 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '11:40'), 29);
   });
 
+  it('clamps near-target taper to 0x instead of snapping back to full multiplier when rawRoom reaches target', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '18.28';
+    state.states[AC_ID].attributes.current_temperature = 25.5;
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '19:30'), 23);
+
+    // 5 minutes later, rawRoom crosses target (18.52 >= 18.5) while smoothed room still lags below target (18.34):
+    // must clamp multiplier to 0x and step down to 22.5°C instead of snapping to 5x and stepping up to 23.5°C
+    state.roomState[AC_ID].lastTick = Date.now() - 5 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 5 * 60000;
+    state.states[SENSOR_ID].state = '18.52';
+    state.states[AC_ID].attributes.current_temperature = 26.0;
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '19:30'), 22.5);
+  });
+
   it('holds minTemp when idle and room is already at or above target (prevents 17 <-> 17.5 chatter)', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
     state.states[SENSOR_ID].state = '18.01';
@@ -551,7 +566,7 @@ describe('getEffectiveFan', () => {
     assert.equal(getEffectiveFan(ac, 'auto', 17, 'heat'), 'low');
   });
 
-  it('forces high fan on ceiling heat pooling (>=8°C gap when heating & below target) and respects maxFan cap', () => {
+  it('forces high fan on ceiling heat pooling (>=8°C gap), holds until <5°C (3°C hysteresis), and respects maxFan cap', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30 };
     state.states[SENSOR_ID].state = '18.0';
     state.states[AC_ID].attributes.current_temperature = 26.5;
@@ -560,11 +575,20 @@ describe('getEffectiveFan', () => {
     // 8.5°C ceiling gap -> high when uncapped
     assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat', true, 'high'), 'high');
 
-    // Capped at medium -> returns medium
+    // Intake cools 3°C to 23.5°C (5.5°C gap >= 5°C ceilingOff) -> stays high after hold expires
     state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
+    state.roomState[AC_ID].rawInternal = 23.5;
+    assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat', true, 'high'), 'high');
+
+    // Intake cools to 22.5°C (4.5°C gap < 5°C ceilingOff) -> releases back to medium
+    state.roomState[AC_ID].rawInternal = 22.5;
+    assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat', true, 'high'), 'medium');
+
+    // Gap returns to 8.5°C: capped at medium -> returns medium, capped at low -> returns low
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
+    state.roomState[AC_ID].rawInternal = 26.5;
     assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat', true, 'medium'), 'medium');
 
-    // Capped at low -> returns low
     state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
     assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat', true, 'low'), 'low');
   });
@@ -754,29 +778,29 @@ describe('evaluateLogic', () => {
     assert.equal(sent.length, 0);
   });
 
-  it('keeps ACs on by default when zone.home is 0 and sends urgent prompt every 20 minutes', () => {
+  it('keeps ACs on by default when zone.home is 0 and sends a persistent sticky prompt once without repeating', () => {
     state.states['zone.home'].state = '0';
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
-    // First tick: sends urgent actionable prompt, does NOT turn off AC
+    // First tick: sends persistent sticky prompt on dedicated ac_away channel, does NOT turn off AC
     evaluateLogic(fakeWs);
     assert.equal(sent.find(m => m.domain === 'climate' && m.service === 'turn_off'), undefined);
     const prompts1 = sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_away_prompt');
     assert.equal(prompts1.length, 1);
     assert.match(prompts1[0].service_data.message, /24\+ hours/);
-    assert.equal(prompts1[0].service_data.data.priority, 'high');
+    assert.equal(prompts1[0].service_data.data.channel, 'ac_away');
+    assert.equal(prompts1[0].service_data.data.importance, 'default');
+    assert.equal(prompts1[0].service_data.data.persistent, true);
+    assert.equal(prompts1[0].service_data.data.sticky, true);
+    assert.equal(prompts1[0].service_data.data.vibrationPattern, undefined);
+    assert.equal(prompts1[0].service_data.data.priority, undefined);
     assert.equal(prompts1[0].service_data.data.actions.length, 2);
 
-    // 10 minutes later: does not re-prompt yet
-    state.lastAwayPromptAt = Date.now() - 10 * 60000;
+    // 30 minutes later: still does NOT re-prompt
+    state.lastAwayPromptAt = Date.now() - 30 * 60000;
     evaluateLogic(fakeWs);
     assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_away_prompt').length, 1);
-
-    // 20 minutes later: re-prompts
-    state.lastAwayPromptAt = Date.now() - 20 * 60000;
-    evaluateLogic(fakeWs);
-    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_away_prompt').length, 2);
   });
 
   it('turns off ACs and clears prompt when user taps AC_AWAY_OFF', () => {
