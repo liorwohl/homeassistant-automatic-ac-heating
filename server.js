@@ -51,6 +51,7 @@ const FAN_RANKS = { low: 0, medium: 1, high: 2 }; // Numeric order used to clamp
 // Defrost detection (°C)
 const DEFROST_DROP_DELTA = 4;                     // Freeze setpoint/fan if AC intake temp (acTemp) suddenly drops by this much
 const T2_DEFROST_DROP_DELTA = 8;                  // Freeze setpoint/fan immediately if indoor coil temp (T2) drops by this much
+const T2_DEFROST_MAX_TEMP = 25;                   // Require T2 below this temp for drop-based defrost hold (avoids fan-up false traps)
 
 // Shared state used by the automation and unit tests
 export const state = {
@@ -512,7 +513,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const compressorOff = !Number.isNaN(hz) && hz === 0;
   const isIdle = compressorOff || attributes?.hvac_action === 'idle';
   const isCoilDrop = !compressorOff && prev?.modeTag !== 'coast' && !inCoastWakeup && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
-  const isT2Drop = prev?.modeTag !== 'coast' && !Number.isNaN(rawT2) && (rawT2 < 15 || (!compressorOff && typeof prev?.t2 === 'number' && rawT2 <= prev.t2 - T2_DEFROST_DROP_DELTA));
+  const isT2Drop = prev?.modeTag !== 'coast' && !Number.isNaN(rawT2) && (rawT2 < 15 || (!compressorOff && rawT2 < T2_DEFROST_MAX_TEMP && typeof prev?.t2 === 'number' && rawT2 <= prev.t2 - T2_DEFROST_DROP_DELTA));
   if (targetMode === 'heat' && sameTarget && (attributes?.hvac_action === 'defrosting' || isCoilDrop || isT2Drop)) {
     state.roomState[acConfig.entity_id] = {
       ...prev,
@@ -694,6 +695,9 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   let fan;
   if (isIdle) {
     fan = 'low';
+  } else if (compressorOff && demand > 0 && prevFan && prevFan !== 'low' && demand < FAST_WARMUP_DELTA) {
+    // Hold active cruise fan during brief 0 Hz pauses while still below target (prevents high -> low -> high churn & startup T2 spikes)
+    fan = prevFan;
   } else {
     const highByDemand = demand >= FAST_WARMUP_DELTA || (prevFan === 'high' && demand >= FAST_WARMUP_DELTA - FAN_HYSTERESIS);
     const highByHz = !Number.isNaN(hz) && ((!inStartupSurge && hz >= highHzOn) || (prevFan === 'high' && hz >= highHzOff));
