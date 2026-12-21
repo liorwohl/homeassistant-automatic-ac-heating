@@ -22,6 +22,7 @@ const ALL_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 // Timing & debounce limits
 const MAX_SENSOR_AGE_HOURS = 2;                   // Mark room temp sensor as offline if no update for this many hours
 const RATE_LIMIT_MINUTES = 5;                     // Wait at least this long between 0.5°C setpoint tweaks in cruise mode
+const COAST_WAKEUP_HOLD_MINUTES = 10;             // Hold seeded intake & block downward steps while compressor warms up after coast
 const HEARTBEAT_MINUTES = 15;                     // How often to print a full status summary to the logs
 const OFFLINE_DEBOUNCE_MINUTES = 5;               // Wait this long before alerting that an AC is offline
 const WINDOW_DEBOUNCE_MINUTES = 3;                // Window must stay open this long before turning off ACs
@@ -504,12 +505,13 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const rawT2 = Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
 
   const now = Date.now();
+  const inCoastWakeup = Boolean(sameTarget && prev.coastWokeAt && (now - prev.coastWokeAt) < COAST_WAKEUP_HOLD_MINUTES * MINUTE_MS);
 
   // Hold setpoint during defrost (explicit hvac_action, T2 < 15°C, or >=4°C intake / >=8°C T2 drop while compressor is running)
   const hz = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
   const compressorOff = !Number.isNaN(hz) && hz === 0;
   const isIdle = compressorOff || attributes?.hvac_action === 'idle';
-  const isCoilDrop = !compressorOff && prev?.modeTag !== 'coast' && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
+  const isCoilDrop = !compressorOff && prev?.modeTag !== 'coast' && !inCoastWakeup && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
   const isT2Drop = prev?.modeTag !== 'coast' && !Number.isNaN(rawT2) && (rawT2 < 15 || (!compressorOff && typeof prev?.t2 === 'number' && rawT2 <= prev.t2 - T2_DEFROST_DROP_DELTA));
   if (targetMode === 'heat' && sameTarget && (attributes?.hvac_action === 'defrosting' || isCoilDrop || isT2Drop)) {
     state.roomState[acConfig.entity_id] = {
@@ -534,11 +536,13 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const heatOffset = targetMode === 'heat' ? (Number.parseFloat(acConfig.heat_offset) || 0) : 0;
   const tempMultiplier = Number.parseFloat(acConfig.temp_multiplier) || 1;
 
-  // Smooth room and internal AC temps over a 20-minute window (on coast wake-up, drop stale coast history and seed running ceiling pocket)
+  // Smooth room and internal AC temps over a 20-minute window (on coast wake-up, seed running ceiling pocket and don't pull it down while cold)
   const dtMin = sameTarget ? Math.max(0, (now - prev.lastTick) / MINUTE_MS) : 0;
   const alpha = sameTarget ? Math.min(1, dtMin / 20) : 1;
   const room = (!sameTarget || wakingFromCoast) ? rawRoom : prev.room + alpha * (rawRoom - prev.room);
-  let internal = (!sameTarget || wakingFromCoast) ? rawInternal : prev.internal + alpha * (rawInternal - prev.internal);
+  let internal = (!sameTarget || wakingFromCoast)
+    ? rawInternal
+    : (inCoastWakeup && rawInternal < prev.internal ? prev.internal : prev.internal + alpha * (rawInternal - prev.internal));
   if (wakingFromCoast && heatOffset < 0) {
     internal = rawInternal - heatOffset;
   }
@@ -589,7 +593,8 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       const baseSetpoint = resumingActive ? currentSetpoint : prev.setpoint;
       const minSinceChange = resumingActive ? RATE_LIMIT_MINUTES : Math.max(0, (now - prev.lastChange) / MINUTE_MS);
       const diff = desired - baseSetpoint;
-      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO) {
+      const holdWakeupDip = inCoastWakeup && diff < 0 && rawError > 0;
+      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip) {
         nextSetpoint = baseSetpoint;
         lastChange = resumingActive ? 0 : prev.lastChange;
       } else {
@@ -635,7 +640,8 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     modeTag,
     t2: Number.isNaN(rawT2) ? prev?.t2 : rawT2,
     fanChangedAt: sameTarget ? prev?.fanChangedAt : 0,
-    lastZeroHzAt: isIdle ? now : (sameTarget ? (prev?.lastZeroHzAt ?? 0) : 0)
+    lastZeroHzAt: isIdle ? now : (sameTarget ? (prev?.lastZeroHzAt ?? 0) : 0),
+    coastWokeAt: wakingFromCoast ? now : (sameTarget && modeTag !== 'coast' ? (prev?.coastWokeAt ?? 0) : 0)
   };
   return nextSetpoint;
 }

@@ -306,6 +306,44 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), 24);
   });
 
+  it('holds seeded internal temp and blocks downward steps for 10 minutes after coast exit while intake is still cold', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '18.4';
+    state.states[AC_ID].attributes.current_temperature = 20;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), 17);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coast');
+
+    // Wakes from coast at room=17.77, acTemp=20 -> seeds internal=23.0, error=0.23, effMult=2.875 -> desired=20.66 -> 20.5°C
+    state.roomState[AC_ID].lastTick = Date.now() - 15 * 60000;
+    state.states[SENSOR_ID].state = '17.77';
+    state.states[AC_ID].attributes.current_temperature = 20;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), 20.5);
+    assert.equal(state.roomState[AC_ID].internal, 23);
+
+    // 5 minutes later, intake is still cold (dips briefly to 19°C < 23°C) -> must NOT pull internal down,
+    // must NOT falsely trip defrost-hold, and must NOT step setpoint down to 20°C
+    const fiveMinAgo = Date.now() - 5 * 60000;
+    state.roomState[AC_ID].coastWokeAt = fiveMinAgo;
+    state.roomState[AC_ID].lastTick = fiveMinAgo;
+    state.roomState[AC_ID].lastChange = fiveMinAgo;
+    state.states[AC_ID].attributes.current_temperature = 19;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), 20.5);
+    assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+    assert.equal(state.roomState[AC_ID].internal, 23);
+
+    // Room warms to 17.96 (still below target; diff=-0.39°C past 0.35°C deadband) at minute 6 -> holdWakeupDip still holds 20.5°C
+    state.states[SENSOR_ID].state = '17.96';
+    state.states[AC_ID].attributes.current_temperature = 22;
+    state.roomState[AC_ID].lastTick = Date.now() - 60000;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), 20.5);
+
+    // After 10-minute wake-up window expires -> normal downward stepping resumes (20.5 -> 20.0°C)
+    state.roomState[AC_ID].coastWokeAt = Date.now() - 11 * 60000;
+    state.roomState[AC_ID].lastTick = Date.now() - 5 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 5 * 60000;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), 20);
+  });
+
   it('caps setpoint step to 0.5°C per tick even after hours in coil-hold', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5, coil_overheat_temp: 46 };
     state.states[SENSOR_ID].state = '17.6';
@@ -788,6 +826,7 @@ describe('evaluateLogic', () => {
     assert.equal(sent.find(m => m.domain === 'climate' && m.service === 'turn_off'), undefined);
     const prompts1 = sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_away_prompt');
     assert.equal(prompts1.length, 1);
+    assert.match(prompts1[0].service_data.title, /AC is still ON/);
     assert.match(prompts1[0].service_data.message, /24\+ hours/);
     assert.equal(prompts1[0].service_data.data.channel, 'ac_away');
     assert.equal(prompts1[0].service_data.data.importance, 'default');
