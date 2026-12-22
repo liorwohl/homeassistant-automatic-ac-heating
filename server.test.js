@@ -151,6 +151,20 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 19);
     assert.equal(state.roomState[AC_ID].modeTag, 'defrost-hold');
     assert.equal(state.roomState[AC_ID].internal, 19);
+    const firstDefrostTs = state.roomState[AC_ID].defrostStartedAt;
+    assert.ok(firstDefrostTs > 0);
+
+    // Consecutive defrost tick preserves original defrostStartedAt
+    state.roomState[AC_ID].defrostStartedAt = firstDefrostTs - 3 * 60000;
+    assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), 19);
+    assert.equal(state.roomState[AC_ID].defrostStartedAt, firstDefrostTs - 3 * 60000);
+
+    // Exits defrost -> clears defrostStartedAt
+    state.states[AC_ID].attributes.current_temperature = 19;
+    state.states[AC_ID].attributes.hvac_action = 'heating';
+    getEffectiveTemp(ac, 17, 'heat', '05:00');
+    assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+    assert.equal(state.roomState[AC_ID].defrostStartedAt, 0);
   });
 
   it('holds setpoint when acTemp plunges >=4°C while hvac_action still reports heating (unless T2 is hot >=25°C)', () => {
@@ -531,6 +545,27 @@ describe('getEffectiveTemp', () => {
     state.states[T2_ID] = { state: '42' };
     assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), 26.5);
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+  });
+
+  it('resumes coast across restarts when AC is already idle at min_temp inside the coast deadband', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '18.34';
+    state.states[AC_ID].attributes.current_temperature = 20.5;
+    state.states[AC_ID].attributes.temperature = 17;
+    state.states[AC_ID].attributes.hvac_action = 'idle';
+    state.states[HZ_ID] = { state: '0' };
+
+    // Fresh boot (no prev roomState): 18.34 > 18.5 - 0.2 -> stays in coast at 17°C instead of waking to 18°C
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), 17);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coast');
+
+    // Fresh boot when room already dropped to coast exit (18.25 <= 18.3): wakes cleanly into cruise with coastWokeAt set
+    state.roomState = {};
+    state.states[SENSOR_ID].state = '18.25';
+    const woke = getEffectiveTemp(ac, 18.5, 'heat', '08:30');
+    assert.ok(woke > 17);
+    assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+    assert.ok(state.roomState[AC_ID].coastWokeAt > 0);
   });
 });
 
@@ -1243,5 +1278,23 @@ describe('evaluateLogic', () => {
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(getStuckAlerts().length, 3);
+  });
+
+  it('stays silently in coast on restart when AC is already idle at min_temp and low fan inside coast deadband', () => {
+    state.config.acs = [{ entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 }];
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 18.5, mode: 'heat', fan: 'auto' }];
+    state.states[SENSOR_ID].state = '18.34';
+    state.states[AC_ID].attributes.current_temperature = 20.5;
+    state.states[AC_ID].attributes.temperature = 17;
+    state.states[AC_ID].attributes.fan_mode = 'low';
+    state.states[AC_ID].attributes.hvac_action = 'idle';
+    state.states[HZ_ID] = { state: '0' };
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    evaluateLogic(fakeWs);
+    assert.equal(sent.length, 0);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coast');
   });
 });

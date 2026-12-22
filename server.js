@@ -524,13 +524,21 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       rawInternal,
       blockTime,
       lastTick: now,
-      modeTag: 'defrost-hold'
+      modeTag: 'defrost-hold',
+      defrostStartedAt: prev.modeTag === 'defrost-hold' ? prev.defrostStartedAt : now
     };
     return prev.setpoint;
   }
 
+  const currentSetpoint = Number.parseFloat(attributes?.temperature);
+  const resumingCoast = !prev
+    && targetMode === 'heat'
+    && acState?.state === 'heat'
+    && currentSetpoint === minTemp
+    && isIdle;
+
   const coastDelta = updateOutdoorTrend() === 'up' ? 0 : COAST_DELTA;
-  const inCoast = sameTarget && prev.modeTag === 'coast';
+  const inCoast = (sameTarget && prev.modeTag === 'coast') || resumingCoast;
   const shouldCoast = inCoast
     ? rawRoom > targetTemp - COAST_HYSTERESIS
     : (rawRoom >= targetTemp + coastDelta || (isIdle && rawRoom >= targetTemp));
@@ -561,7 +569,6 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const inFastWarmup = sameTarget && prev.modeTag === 'fast-warmup';
   const warmupThreshold = inFastWarmup ? FAST_WARMUP_DELTA - FAST_WARMUP_HYSTERESIS : FAST_WARMUP_DELTA;
 
-  const currentSetpoint = Number.parseFloat(attributes?.temperature);
   const resumingActive = !prev
     && acState?.state === targetMode
     && !Number.isNaN(currentSetpoint)
@@ -645,7 +652,8 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     t2: Number.isNaN(rawT2) ? prev?.t2 : rawT2,
     fanChangedAt: sameTarget ? prev?.fanChangedAt : 0,
     lastZeroHzAt: isIdle ? now : (sameTarget ? (prev?.lastZeroHzAt ?? 0) : 0),
-    coastWokeAt: wakingFromCoast ? now : (sameTarget && modeTag !== 'coast' ? (prev?.coastWokeAt ?? 0) : 0)
+    coastWokeAt: wakingFromCoast ? now : (sameTarget && modeTag !== 'coast' ? (prev?.coastWokeAt ?? 0) : 0),
+    defrostStartedAt: 0
   };
   return nextSetpoint;
 }
@@ -938,6 +946,9 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
 
   const targetTemp = Number.parseFloat(target.temp);
   const maxFan = target.max_fan || 'high';
+  const prevRoomState = state.roomState[ac.entity_id];
+  const prevMode = prevRoomState?.modeTag;
+  const prevDefrostStartedAt = prevRoomState?.defrostStartedAt;
   const effectiveTemp = getEffectiveTemp(ac, targetTemp, target.mode, target.time, !sensorError, target.fan, maxFan);
   const effectiveFan = getEffectiveFan(ac, target.fan, targetTemp, target.mode, !sensorError, maxFan);
   const rs = state.roomState[ac.entity_id];
@@ -951,6 +962,13 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   const sensorInfo = (rs
     ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
     : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + hzInfo + t2Info + actionInfo + energyInfo;
+
+  if (rs && prevMode && prevMode !== rs.modeTag) {
+    const durationInfo = prevMode === 'defrost-hold' && prevDefrostStartedAt
+      ? ` duration=${((now - prevDefrostStartedAt) / MINUTE_MS).toFixed(1)}m`
+      : '';
+    log(`[STATE] ${ac.entity_id}: mode ${prevMode} -> ${rs.modeTag}${durationInfo} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
+  }
 
   // Detect frozen AC internal temp sensor (heating with hot coil & low acTemp, or idle with acTemp hotter than coil)
   const stuckLow = target.mode === 'heat' && s.state === 'heat' && rs && !Number.isNaN(hzVal) && !Number.isNaN(t2Val)
@@ -1059,7 +1077,7 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   }
   if (fanMismatch) {
     if (!state.pendingFanTimers[ac.entity_id] && !isDuplicateCmd('climate', 'set_fan_mode', [ac.entity_id], { fan_mode: effectiveFan })) {
-      log(`[DECISION] ${ac.entity_id}: fan ${s.attributes.fan_mode} -> ${effectiveFan} (block ${target.time})`);
+      log(`[DECISION] ${ac.entity_id}: fan ${s.attributes.fan_mode} -> ${effectiveFan} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
     }
     actions.fan.push({ entity_id: ac.entity_id, fan: effectiveFan });
   }
@@ -1444,6 +1462,21 @@ app.get('/api/logs/download', (req, res) => {
 const port = process.env.SUPERVISOR_INGRESS_PORT || 8099;
 
 if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      log(`[SYS] Shutting down on ${sig}`);
+      process.exit(0);
+    });
+  }
+  process.on('uncaughtException', (err) => {
+    log(`[ERROR] Uncaught exception: ${err.stack || err.message}`);
+    process.exit(1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    log(`[ERROR] Unhandled rejection: ${reason instanceof Error ? (reason.stack || reason.message) : String(reason)}`);
+    process.exit(1);
+  });
+
   if (token) {
     pruneOldLogs();
     connectWebSocket();
