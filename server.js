@@ -23,6 +23,8 @@ const ALL_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const MAX_SENSOR_AGE_HOURS = 2;                   // Mark room temp sensor as offline if no update for this many hours
 const RATE_LIMIT_MINUTES = 5;                     // Wait at least this long between 0.5°C setpoint tweaks in cruise mode
 const COAST_WAKEUP_HOLD_MINUTES = 10;             // Hold seeded intake & block downward steps while compressor warms up after coast
+const COAST_WAKEUP_MAX_GAP = 7;                   // Cap coast-wake internal seed at room + this delta (prevents over-seeding warm/stale acTemp)
+const STUCK_AC_TEMP_MINUTES = 20;                 // Alert (and repeat every X min) if AC internal temp freezes at an impossible reading
 const HEARTBEAT_MINUTES = 15;                     // How often to print a full status summary to the logs
 const OFFLINE_DEBOUNCE_MINUTES = 5;               // Wait this long before alerting that an AC is offline
 const WINDOW_DEBOUNCE_MINUTES = 3;                // Window must stay open this long before turning off ACs
@@ -67,6 +69,7 @@ export const state = {
   offlineSince: {},
   offlineNotified: new Set(), // Memory tracker to prevent offline notification spam every 60 seconds
   presetNotified: new Set(),  // Tracks ACs already notified for an active rogue preset glitch
+  stuckAcTemp: {},            // Tracks frozen AC internal temp sensors: { [entity_id]: { val, since, lastNotifiedAt } }
   windowOpenSince: {},
   awayDecision: null, // null (unanswered), 'off', or 'keep'
   lastAwayPromptAt: 0
@@ -512,7 +515,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const hz = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
   const compressorOff = !Number.isNaN(hz) && hz === 0;
   const isIdle = compressorOff || attributes?.hvac_action === 'idle';
-  const isCoilDrop = !compressorOff && prev?.modeTag !== 'coast' && !inCoastWakeup && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
+  const isCoilDrop = !compressorOff && prev?.modeTag !== 'coast' && !inCoastWakeup && (Number.isNaN(rawT2) || rawT2 < T2_DEFROST_MAX_TEMP) && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
   const isT2Drop = prev?.modeTag !== 'coast' && !Number.isNaN(rawT2) && (rawT2 < 15 || (!compressorOff && rawT2 < T2_DEFROST_MAX_TEMP && typeof prev?.t2 === 'number' && rawT2 <= prev.t2 - T2_DEFROST_DROP_DELTA));
   if (targetMode === 'heat' && sameTarget && (attributes?.hvac_action === 'defrosting' || isCoilDrop || isT2Drop)) {
     state.roomState[acConfig.entity_id] = {
@@ -545,7 +548,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     ? rawInternal
     : (inCoastWakeup && rawInternal < prev.internal ? prev.internal : prev.internal + alpha * (rawInternal - prev.internal));
   if (wakingFromCoast && heatOffset < 0) {
-    internal = rawInternal - heatOffset;
+    internal = Math.max(rawInternal, Math.min(rawInternal - heatOffset, rawRoom + COAST_WAKEUP_MAX_GAP));
   }
 
   const rawError = targetTemp - rawRoom;
@@ -772,11 +775,24 @@ function getActiveAcs() {
     });
 }
 
+function clearStuckAcTempState(ws, entityId) {
+  if (state.stuckAcTemp[entityId]?.lastNotifiedAt > 0) {
+    callService(ws, 'notify', 'notify', null, {
+      message: 'clear_notification',
+      data: { tag: `ac_stuck_temp_${entityId}` }
+    });
+  }
+  delete state.stuckAcTemp[entityId];
+}
+
 // Shut down active ACs and notify with the given reason
 function shutdownActiveAcs(ws, reason, timeStr, isHeartbeat) {
   state.lastScheduleKeys = {};
   state.roomState = {};
   state.presetNotified.clear();
+  for (const id of Object.keys(state.stuckAcTemp)) {
+    clearStuckAcTempState(ws, id);
+  }
   const activeAcs = getActiveAcs();
 
   if (activeAcs.length > 0) {
@@ -895,6 +911,10 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
     delete state.lastScheduleKeys[ac.entity_id];
     delete state.roomState[ac.entity_id];
     state.presetNotified.delete(ac.entity_id);
+    if (state.stuckAcTemp[ac.entity_id]?.lastNotifiedAt > 0) {
+      actions.clearStuckAcTemp.push(ac.entity_id);
+    }
+    delete state.stuckAcTemp[ac.entity_id];
     if (s.state !== 'off') {
       log(`[DECISION] ${ac.entity_id}: scheduled off (${target.time}), currently ${s.state} -> turn_off`);
       actions.turnOff.push(ac.entity_id);
@@ -931,6 +951,38 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   const sensorInfo = (rs
     ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
     : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + hzInfo + t2Info + actionInfo + energyInfo;
+
+  // Detect frozen AC internal temp sensor (heating with hot coil & low acTemp, or idle with acTemp hotter than coil)
+  const stuckLow = target.mode === 'heat' && s.state === 'heat' && rs && !Number.isNaN(hzVal) && !Number.isNaN(t2Val)
+    && hzVal >= 25 && t2Val >= 35 && rs.rawInternal <= rs.rawRoom + 2.5;
+  const stuckHigh = target.mode === 'heat' && s.state === 'heat' && rs && !Number.isNaN(hzVal) && !Number.isNaN(t2Val)
+    && hzVal === 0 && rs.rawInternal >= t2Val + 1.5;
+  if (stuckLow || stuckHigh) {
+    const prevStuck = state.stuckAcTemp[ac.entity_id];
+    if (!prevStuck || prevStuck.val !== rs.rawInternal) {
+      state.stuckAcTemp[ac.entity_id] = { val: rs.rawInternal, since: now, lastNotifiedAt: prevStuck?.lastNotifiedAt ?? 0 };
+    } else {
+      const stuckMin = (now - prevStuck.since) / MINUTE_MS;
+      const dueForAlert = prevStuck.lastNotifiedAt === 0 || (now - prevStuck.lastNotifiedAt) >= STUCK_AC_TEMP_MINUTES * MINUTE_MS;
+      if (stuckMin >= STUCK_AC_TEMP_MINUTES && dueForAlert) {
+        prevStuck.lastNotifiedAt = now;
+        log(`[WARN] ${ac.entity_id}: acTemp stuck at ${rs.rawInternal}°C for ${Math.round(stuckMin)}m (room=${rs.rawRoom}°C, t2=${t2Val}°C, hz=${hzVal})`);
+        actions.stuckAcTemp.push({
+          entity_id: ac.entity_id,
+          acTemp: rs.rawInternal,
+          room: rs.rawRoom,
+          t2: t2Val,
+          hz: hzVal,
+          mins: Math.round(stuckMin)
+        });
+      }
+    }
+  } else if (state.stuckAcTemp[ac.entity_id]) {
+    if (state.stuckAcTemp[ac.entity_id].lastNotifiedAt > 0) {
+      actions.clearStuckAcTemp.push(ac.entity_id);
+    }
+    delete state.stuckAcTemp[ac.entity_id];
+  }
 
   // Auto-clear any non-none preset (e.g. sleep/away/eco/boost) and Midea frost_protect switch
   const activePreset = s.attributes?.preset_mode && s.attributes.preset_mode !== 'none' ? s.attributes.preset_mode : null;
@@ -1153,6 +1205,28 @@ function dispatchActions(ws, actions, timeStr) {
       message: `Falling back to AC internal sensor:\n${actions.offlineSensors.join('\n')}`
     });
   }
+
+  for (const { entity_id, acTemp, room, t2, hz, mins } of actions.stuckAcTemp) {
+    const name = state.states[entity_id]?.attributes?.friendly_name || entity_id;
+    callService(ws, 'notify', 'notify', null, {
+      title: `⚠️ ${name} temp sensor stuck (${timeStr})`,
+      message: `acTemp frozen at ${acTemp}°C for ${mins}m (room=${room}°C, t2=${t2}°C, hz=${hz}). Turn the AC off and let the add-on restart it.`,
+      data: {
+        tag: `ac_stuck_temp_${entity_id}`,
+        channel: 'ac_stuck_temp',
+        importance: 'high',
+        color: '#ff3b30',
+        notification_icon: 'mdi:thermometer-alert'
+      }
+    });
+  }
+
+  for (const entity_id of actions.clearStuckAcTemp) {
+    callService(ws, 'notify', 'notify', null, {
+      message: 'clear_notification',
+      data: { tag: `ac_stuck_temp_${entity_id}` }
+    });
+  }
 }
 
 // Main check: verify master switch, presence, windows, and schedule, then send AC commands
@@ -1177,7 +1251,7 @@ export function evaluateLogic(ws) {
     return;
   }
 
-  const actions = { turnOff: [], clearPreset: [], temp: [], fan: [], swing: [], led: [], notify: [], offlineAcs: [], offlineSensors: [] };
+  const actions = { turnOff: [], clearPreset: [], temp: [], fan: [], swing: [], led: [], notify: [], offlineAcs: [], offlineSensors: [], stuckAcTemp: [], clearStuckAcTemp: [] };
   for (const ac of state.config.acs) {
     evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions);
   }
@@ -1319,6 +1393,7 @@ app.post('/api/config', (req, res) => {
   state.windowOpenSince = {};
   state.outdoorTrend = null;
   state.presetNotified.clear();
+  state.stuckAcTemp = {};
   lastHeartbeatAt = 0;
   rebuildRelevantEntities();
   fs.writeFileSync(DATA_FILE, JSON.stringify(state.config, null, 2));

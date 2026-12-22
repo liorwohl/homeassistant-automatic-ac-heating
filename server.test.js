@@ -30,6 +30,7 @@ function resetState() {
   state.offlineSince = {};
   state.offlineNotified = new Set();
   state.presetNotified = new Set();
+  state.stuckAcTemp = {};
   state.windowOpenSince = {};
   state.awayDecision = null;
   state.lastAwayPromptAt = 0;
@@ -152,12 +153,12 @@ describe('getEffectiveTemp', () => {
     assert.equal(state.roomState[AC_ID].internal, 19);
   });
 
-  it('holds setpoint when acTemp plunges >=4°C while hvac_action still reports heating', () => {
+  it('holds setpoint when acTemp plunges >=4°C while hvac_action still reports heating (unless T2 is hot >=25°C)', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -2, temp_multiplier: 3 };
     state.states[AC_ID].attributes.current_temperature = 27;
     const initial = getEffectiveTemp(ac, 17, 'heat', '05:00');
 
-    // Coil plunges to 15.5°C during Midea defrost while hvac_action stays 'heating'
+    // Without T2 sensor: intake plunge to 15.5°C triggers defrost-hold
     state.roomState[AC_ID].lastTick = Date.now() - 5 * 60000;
     state.roomState[AC_ID].lastChange = Date.now() - 5 * 60000;
     state.states[AC_ID].attributes.current_temperature = 15.5;
@@ -166,6 +167,13 @@ describe('getEffectiveTemp', () => {
     assert.equal(getEffectiveTemp(ac, 17, 'heat', '05:00'), initial);
     assert.equal(state.roomState[AC_ID].modeTag, 'defrost-hold');
     assert.equal(state.roomState[AC_ID].internal, 27);
+
+    // With hot T2 (42°C >= 25°C): intake drop to 20°C (e.g. frozen sensor) must NOT trap defrost-hold
+    state.roomState[AC_ID].lastTick = Date.now() - 5 * 60000;
+    state.states[AC_ID].attributes.current_temperature = 20;
+    state.states[T2_ID] = { state: '42' };
+    getEffectiveTemp(ac, 17, 'heat', '05:00');
+    assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
   });
 
   it('holds setpoint when T2 drops >=8°C below 25°C, and ignores normal fan-up coil cooling above 25°C', () => {
@@ -349,6 +357,20 @@ describe('getEffectiveTemp', () => {
     state.roomState[AC_ID].lastTick = Date.now() - 5 * 60000;
     state.roomState[AC_ID].lastChange = Date.now() - 5 * 60000;
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), 20);
+  });
+
+  it('caps coast-wake internal seed at room + 7°C so stale warm acTemp does not over-boost setpoint', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '18.4';
+    state.states[AC_ID].attributes.current_temperature = 24.5;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 17);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coast');
+
+    // Wakes with stale warm acTemp=24.5°C (room=17.8°C): caps seed at 17.8+7=24.8°C (not 27.5°C) -> 22.5°C (not 25°C)
+    state.roomState[AC_ID].lastTick = Date.now() - 30 * 60000;
+    state.states[SENSOR_ID].state = '17.8';
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 22.5);
+    assert.equal(state.roomState[AC_ID].internal, 24.8);
   });
 
   it('caps setpoint step to 0.5°C per tick even after hours in coil-hold', () => {
@@ -1161,5 +1183,65 @@ describe('evaluateLogic', () => {
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(sent.filter(m => m.domain === 'switch' && m.service === 'turn_off').length, 1);
+  });
+
+  it('alerts every 20 minutes when AC internal temp is frozen at an impossible reading and clears when recovered', () => {
+    state.config.acs = [{ entity_id: AC_ID, temp_sensor: SENSOR_ID, min_temp: 17, max_temp: 30, heat_offset: -3, temp_multiplier: 5 }];
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 18, mode: 'heat', fan: 'auto' }];
+    state.states[SENSOR_ID].state = '18.1';
+    state.states[AC_ID].attributes.current_temperature = 20;
+    state.states[AC_ID].attributes.temperature = 22;
+    state.states[HZ_ID] = { state: '37' };
+    state.states[T2_ID] = { state: '42' };
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+    const getStuckAlerts = () => sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === `ac_stuck_temp_${AC_ID}` && m.service_data?.message !== 'clear_notification');
+
+    // First detection: starts timer, no alert yet
+    evaluateLogic(fakeWs);
+    assert.equal(getStuckAlerts().length, 0);
+    assert.equal(state.stuckAcTemp[AC_ID].val, 20);
+
+    // 20 minutes later still frozen at 20°C with hot coil (42°C) -> sends first alert
+    state.stuckAcTemp[AC_ID].since = Date.now() - 20 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getStuckAlerts().length, 1);
+    assert.equal(getStuckAlerts()[0].service_data.data.channel, 'ac_stuck_temp');
+    assert.match(getStuckAlerts()[0].service_data.message, /acTemp frozen at 20°C/);
+
+    // 10 minutes after first alert -> does NOT re-alert yet
+    state.stuckAcTemp[AC_ID].since = Date.now() - 30 * 60000;
+    state.stuckAcTemp[AC_ID].lastNotifiedAt = Date.now() - 10 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getStuckAlerts().length, 1);
+
+    // 20 minutes after first alert -> repeats notification
+    state.stuckAcTemp[AC_ID].since = Date.now() - 40 * 60000;
+    state.stuckAcTemp[AC_ID].lastNotifiedAt = Date.now() - 20 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getStuckAlerts().length, 2);
+
+    // acTemp unfreezes to normal 25°C -> clears notification and resets tracker
+    state.states[AC_ID].attributes.current_temperature = 25;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(state.stuckAcTemp[AC_ID], undefined);
+    const clearCalls = sent.filter(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification' && m.service_data?.data?.tag === `ac_stuck_temp_${AC_ID}`);
+    assert.equal(clearCalls.length, 1);
+
+    // Also detects stuck-high while idle (hz=0, acTemp=24.5 >= t2=21.5 + 1.5)
+    state.states[AC_ID].attributes.current_temperature = 24.5;
+    state.states[HZ_ID] = { state: '0' };
+    state.states[T2_ID] = { state: '21.5' };
+    evaluateLogic(fakeWs);
+    assert.equal(state.stuckAcTemp[AC_ID].val, 24.5);
+    state.stuckAcTemp[AC_ID].since = Date.now() - 21 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getStuckAlerts().length, 3);
   });
 });
