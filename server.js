@@ -1424,9 +1424,7 @@ app.get('/api/config', (req, res) => res.json(state.config));
 // HTTP API: save new config, reset runtime state, and re-evaluate immediately
 app.post('/api/config', (req, res) => {
   state.config = req.body;
-  state.config.acs = state.config.acs
-    .filter(ac => ac.entity_id)
-    .map(({ min_temp, max_temp, coil_overheat_temp, ...rest }) => rest);
+  state.config.acs = state.config.acs.filter(ac => ac.entity_id);
   state.roomState = {};
   state.lastScheduleKeys = {};
   state.lastCmds = {};
