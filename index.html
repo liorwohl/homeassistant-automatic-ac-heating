@@ -596,7 +596,7 @@
                           <summary>Advanced</summary>
                           <div class="field">
                             <label for="acOffset-${i}" class="field-label">Heat Offset (°C)</label>
-                            <p class="hint">Shifts the AC target relative to its own reading in heat mode (Default: -3°C).</p>
+                            <p class="hint">Fine-tunes heating strength after reaching target temperature. Lower if the room gets too warm; raise if it stays too cold (Default: -3°C).</p>
                             <div class="split-line">
                               <input id="acOffset-${i}" type="range" min="-8" max="4" step="0.5" .value="${ac.heat_offset ?? -3}" @input="${e => this.updateAc(i, 'heat_offset', e.target.value)}">
                               <span class="hint">${ac.heat_offset ?? -3}°C</span>
@@ -604,7 +604,7 @@
                           </div>
                           <div class="field">
                             <label for="acMult-${i}" class="field-label">Temperature Multiplier</label>
-                            <p class="hint">How aggressively the AC reacts to the gap between room and target temp (Default: 1).</p>
+                            <p class="hint">Extra °C added to the AC setpoint for every 1°C the room is below target. Raise if the room gets stuck below target; lower if it overshoots or ramps up too hard (Default: 1).</p>
                             <div class="split-line">
                               <input id="acMult-${i}" type="range" min="1" max="10" step="0.5" .value="${ac.temp_multiplier ?? 1}" @input="${e => this.updateAc(i, 'temp_multiplier', e.target.value)}">
                               <span class="hint">${ac.temp_multiplier ?? 1}×</span>
@@ -612,7 +612,7 @@
                           </div>
                           <div class="field">
                             <label for="acCeilingDelta-${i}" class="field-label">Ceiling Pool Δ (°C)</label>
-                            <p class="hint">AC-to-room temp gap that forces high fan (Default: 8°C).</p>
+                            <p class="hint">Forces high fan when warm air pools near the AC in the ceiling (Auto fan only). Lower to push warm air down sooner using high fan; raise for quieter operation (Default: 8°C).</p>
                             <div class="split-line">
                               <input id="acCeilingDelta-${i}" type="range" min="2" max="15" step="0.5" .value="${ac.ceiling_pool_delta ?? 8}" @input="${e => this.updateAc(i, 'ceiling_pool_delta', e.target.value)}">
                               <span class="hint">${ac.ceiling_pool_delta ?? 8}°C</span>
@@ -620,7 +620,7 @@
                           </div>
                           <div class="field">
                             <label for="acHighHz-${i}" class="field-label">High Fan Hz</label>
-                            <p class="hint">Compressor Hz that forces high fan. Only applies when schedule fan speed is set to Auto (Default: 37 Hz).</p>
+                            <p class="hint">Switches to high fan above this compressor speed (Auto fan only). High fan pulls heat off the coil faster for better efficiency, while light loads stay quieter on lower speeds. Lower for efficiency; raise for quiet (Default: 37 Hz).</p>
                             <div class="split-line">
                               <input id="acHighHz-${i}" type="range" min="15" max="85" step="1" .value="${ac.fan_high_hz ?? 37}" @input="${e => this.updateAc(i, 'fan_high_hz', e.target.value)}">
                               <span class="hint">${ac.fan_high_hz ?? 37} Hz</span>
@@ -657,7 +657,7 @@
 
               <div class="form-group">
                 <label for="outdoorTemp">Outdoor Temperature (for logs)</label>
-                <p class="hint">Logs outdoor temperature with heartbeats for efficiency tracking.</p>
+                <p class="hint">Outdoor Temperature — Stops heating earlier when it's warming up outside, and logs outdoor temperature for efficiency tracking.</p>
                 <select id="outdoorTemp" .value="${this.config.outdoor_temp || ''}" @change="${e => this.handleSelect(e, 'outdoor_temp')}">
                   <option value="">-- None --</option>
                   ${outdoorEntities.map(e => html`
