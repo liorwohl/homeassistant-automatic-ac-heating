@@ -655,10 +655,10 @@
                           </div>
                           <div class="field">
                             <label for="acHighHz-${i}" class="field-label">High Fan Hz</label>
-                            <p class="hint">Compressor Hz that forces high fan. Only applies when schedule fan speed is set to Auto (Default: 40 Hz).</p>
+                            <p class="hint">Compressor Hz that forces high fan. Only applies when schedule fan speed is set to Auto (Default: 37 Hz).</p>
                             <div class="split-line">
-                              <input id="acHighHz-${i}" type="range" min="15" max="85" step="1" .value="${ac.fan_high_hz ?? 40}" @input="${e => this.updateAc(i, 'fan_high_hz', e.target.value)}">
-                              <span class="hint">${ac.fan_high_hz ?? 40} Hz</span>
+                              <input id="acHighHz-${i}" type="range" min="15" max="85" step="1" .value="${ac.fan_high_hz ?? 37}" @input="${e => this.updateAc(i, 'fan_high_hz', e.target.value)}">
+                              <span class="hint">${ac.fan_high_hz ?? 37} Hz</span>
                             </div>
                           </div>
                           <div class="field">

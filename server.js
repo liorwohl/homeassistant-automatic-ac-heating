@@ -43,7 +43,7 @@ const CRUISE_DEADBAND_RATIO = 0.7;                // Require desired setpoint to
 const FAN_HYSTERESIS = 0.2;                       // Buffer (°C) before stepping auto fan down on room-temp demand
 const FAN_HOLD_MINUTES = 5;                       // Minimum time to hold a fan speed before changing again (prevents hunting)
 const FAN_STARTUP_SURGE_MINUTES = 2;              // Ignore high-Hz fan jump briefly after waking from 0 Hz (prevents startup fan spikes)
-const DEFAULT_FAN_HIGH_HZ = 40;                   // Default compressor frequency to switch auto fan to HIGH
+const DEFAULT_FAN_HIGH_HZ = 37;                   // Default compressor frequency to switch auto fan to HIGH
 const FAN_MED_HZ = 15;                            // Switch auto fan to MEDIUM when compressor frequency reaches this Hz
 const FAN_MED_HZ_RELEASE = 10;                    // Keep MEDIUM fan until compressor drops below this Hz
 const DEFAULT_CEILING_POOL_DELTA = 8;             // Default ceiling intake vs room delta (°C) to force HIGH fan
@@ -53,7 +53,7 @@ const FAN_RANKS = { low: 0, medium: 1, high: 2 }; // Numeric order used to clamp
 // Defrost detection (°C)
 const DEFROST_DROP_DELTA = 4;                     // Freeze setpoint/fan if AC intake temp (acTemp) suddenly drops by this much
 const T2_DEFROST_DROP_DELTA = 8;                  // Freeze setpoint/fan immediately if indoor coil temp (T2) drops by this much
-const T2_DEFROST_MAX_TEMP = 25;                   // Require T2 below this temp for drop-based defrost hold (avoids fan-up false traps)
+const T2_DEFROST_MAX_TEMP = 28;                   // Require T2 below this temp for drop-based defrost hold (avoids fan-up false traps)
 
 // Shared state used by the automation and unit tests
 export const state = {
@@ -595,8 +595,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
 
     const jumpDirect = (!sameTarget && !resumingActive)
       || prev?.modeTag === 'fast-warmup'
-      || prev?.modeTag === 'coast'
-      || (isIdle && prev?.modeTag === 'cruise' && desired > prev.setpoint);
+      || prev?.modeTag === 'coast';
     if (jumpDirect) {
       nextSetpoint = Number((Math.round(desired / step) * step).toFixed(1));
       lastChange = nextSetpoint !== prev?.setpoint ? now : (prev?.lastChange ?? now);
@@ -605,9 +604,10 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       const minSinceChange = resumingActive ? RATE_LIMIT_MINUTES : Math.max(0, (now - prev.lastChange) / MINUTE_MS);
       const diff = desired - baseSetpoint;
       const holdWakeupDip = inCoastWakeup && diff < 0 && rawError > 0;
-      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip) {
+      const holdDefrostExitUp = sameTarget && prev.modeTag === 'defrost-hold' && diff > 0;
+      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdDefrostExitUp) {
         nextSetpoint = baseSetpoint;
-        lastChange = resumingActive ? 0 : prev.lastChange;
+        lastChange = holdDefrostExitUp ? now : (resumingActive ? 0 : prev.lastChange);
       } else {
         const delta = Math.max(-step, Math.min(step, diff));
         nextSetpoint = Number((Math.round((baseSetpoint + delta) / step) * step).toFixed(1));
@@ -624,9 +624,10 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     const overheatCfg = Number.parseFloat(acConfig.coil_overheat_temp);
     const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
     const ceilingOn = Number.isNaN(poolDeltaCfg) ? DEFAULT_CEILING_POOL_DELTA : poolDeltaCfg;
-    const isSaturated = !Number.isNaN(overheatCfg) && !Number.isNaN(rawT2)
-      ? (prev?.modeTag === 'coil-hold' ? rawT2 >= overheatCfg - 4 : rawT2 >= overheatCfg)
-      : (prev?.modeTag === 'coil-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn);
+    const isSaturated = (prev?.modeTag === 'coil-hold' && isIdle)
+      || (!Number.isNaN(overheatCfg) && !Number.isNaN(rawT2)
+        ? (prev?.modeTag === 'coil-hold' ? rawT2 >= overheatCfg - 4 : rawT2 >= overheatCfg)
+        : (prev?.modeTag === 'coil-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn));
 
     const blockStep = modeTag === 'fast-warmup' ? fanCapped : nextSetpoint >= holdSetpoint;
     if (isSaturated && blockStep) {
