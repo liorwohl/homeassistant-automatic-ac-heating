@@ -32,6 +32,10 @@ const AWAY_PROMPT_TAG = 'ac_away_prompt';         // Notification ID so the prom
 const CMD_DEDUP_MS = 10000;                       // Ignore identical service calls within this window (prevents double-fires)
 
 // Temperature control thresholds (°C)
+const DEFAULT_MIN_TEMP = 17;                      // Fallback minimum AC setpoint (°C) when HA entity doesn't report min_temp
+const DEFAULT_MAX_TEMP = 30;                      // Fallback maximum AC setpoint (°C) when HA entity doesn't report max_temp
+const SAFE_MIN_TEMP_FLOOR = 16;                   // Clamp HA min_temp to at least 16°C (avoids 7-10°C frost-protect modes during coast)
+const SAFE_MAX_TEMP_CEILING = 30;                 // Clamp HA max_temp to at most 30°C (avoids HA's 35°C generic default)
 const FAST_WARMUP_DELTA = 1.0;                    // Blast max_temp (30°C) when room is >= this much below target
 const FAST_WARMUP_HYSTERESIS = 0.2;               // Exit fast-warmup only once room is within (1.0 - 0.2 = 0.8°C) of target
 const COAST_DELTA = 0.3;                          // Drop to min_temp (17°C) once room is >= this much above target (when outdoor temp is not rising)
@@ -47,7 +51,10 @@ const DEFAULT_FAN_HIGH_HZ = 37;                   // Default compressor frequenc
 const FAN_MED_HZ = 15;                            // Switch auto fan to MEDIUM when compressor frequency reaches this Hz
 const FAN_MED_HZ_RELEASE = 10;                    // Keep MEDIUM fan until compressor drops below this Hz
 const DEFAULT_CEILING_POOL_DELTA = 8;             // Default ceiling intake vs room delta (°C) to force HIGH fan
-const COIL_OVERHEAT_RELEASE_DELTA = 8;            // Hysteresis (°C) below coil_overheat_temp before releasing HIGH fan
+const COIL_OVERHEAT_OFFSET = 28;                  // Auto coil overheat threshold: targetTemp + 28°C (e.g. 18°C -> 46°C, 21°C -> 49°C)
+const COIL_OVERHEAT_MIN = 42;                     // Lower bound (°C) for auto coil overheat guard
+const COIL_OVERHEAT_MAX = 52;                     // Upper bound (°C) for auto coil overheat guard (below hardware high-pressure derating)
+const COIL_OVERHEAT_RELEASE_DELTA = 8;            // Hysteresis (°C) below coil overheat threshold before releasing HIGH fan
 const FAN_RANKS = { low: 0, medium: 1, high: 2 }; // Numeric order used to clamp auto fan to a block's Max Auto Fan
 
 // Defrost detection (°C)
@@ -115,6 +122,20 @@ function clampFan(fan, maxFan = 'high') {
   const maxRank = FAN_RANKS[maxFan] ?? FAN_RANKS.high;
   const fanRank = FAN_RANKS[fan] ?? FAN_RANKS.low;
   return fanRank > maxRank ? maxFan : fan;
+}
+
+// Read AC min/max setpoint limits from Home Assistant attributes, clamped to safe AC bounds
+function getAcTempBounds(attributes) {
+  const rawMin = Number.parseFloat(attributes?.min_temp);
+  const rawMax = Number.parseFloat(attributes?.max_temp);
+  const minTemp = Number.isNaN(rawMin) ? DEFAULT_MIN_TEMP : Math.min(SAFE_MAX_TEMP_CEILING, Math.max(SAFE_MIN_TEMP_FLOOR, rawMin));
+  const maxTemp = Number.isNaN(rawMax) ? DEFAULT_MAX_TEMP : Math.max(minTemp, Math.min(SAFE_MAX_TEMP_CEILING, rawMax));
+  return { minTemp, maxTemp };
+}
+
+// Derive coil overheat threshold relative to target temp (adapts automatically to any target)
+function getCoilOverheatTemp(targetTemp) {
+  return Math.min(COIL_OVERHEAT_MAX, Math.max(COIL_OVERHEAT_MIN, targetTemp + COIL_OVERHEAT_OFFSET));
 }
 
 // Resolve the swing_mode to enforce for a climate entity (null if AC does not report swing_mode)
@@ -482,8 +503,9 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     return targetTemp;
   }
 
-  const minTemp = Number.parseFloat(acConfig.min_temp);
-  const maxTemp = Number.parseFloat(acConfig.max_temp);
+  const acState = state.states[acConfig.entity_id];
+  const attributes = acState?.attributes;
+  const { minTemp, maxTemp } = getAcTempBounds(attributes);
   const clampedTarget = Math.min(maxTemp, Math.max(minTemp, targetTemp));
   if (!useSensor) {
     return clampedTarget;
@@ -491,9 +513,6 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
 
   const prev = state.roomState[acConfig.entity_id];
   const sameTarget = Boolean(prev && prev.targetTemp === targetTemp && prev.targetMode === targetMode);
-
-  const acState = state.states[acConfig.entity_id];
-  const attributes = acState?.attributes;
   const rawRoom = Number.parseFloat(state.states[acConfig.temp_sensor]?.state);
   const rawInternal = Number.parseFloat(attributes?.current_temperature);
   if (Number.isNaN(rawRoom) || Number.isNaN(rawInternal) || rawInternal < 5 || rawInternal > 40) {
@@ -621,12 +640,12 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   if (targetMode === 'heat' && (sameTarget || resumingActive) && modeTag !== 'coast') {
     const holdSetpoint = resumingActive ? currentSetpoint : prev.setpoint;
     const holdLastChange = resumingActive ? 0 : prev.lastChange;
-    const overheatCfg = Number.parseFloat(acConfig.coil_overheat_temp);
+    const overheatTemp = getCoilOverheatTemp(targetTemp);
     const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
     const ceilingOn = Number.isNaN(poolDeltaCfg) ? DEFAULT_CEILING_POOL_DELTA : poolDeltaCfg;
     const isSaturated = (prev?.modeTag === 'coil-hold' && isIdle)
-      || (!Number.isNaN(overheatCfg) && !Number.isNaN(rawT2)
-        ? (prev?.modeTag === 'coil-hold' ? rawT2 >= overheatCfg - 4 : rawT2 >= overheatCfg)
+      || (!Number.isNaN(rawT2)
+        ? (prev?.modeTag === 'coil-hold' ? rawT2 >= overheatTemp - 4 : rawT2 >= overheatTemp)
         : (prev?.modeTag === 'coil-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn));
 
     const blockStep = modeTag === 'fast-warmup' ? fanCapped : nextSetpoint >= holdSetpoint;
@@ -698,9 +717,9 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   const highHzOff = Math.max(FAN_MED_HZ, highHzOn - 10);
   const inStartupSurge = Boolean(rs?.lastZeroHzAt && (now - rs.lastZeroHzAt) < FAN_STARTUP_SURGE_MINUTES * MINUTE_MS);
 
-  const overheatCfg = Number.parseFloat(acConfig.coil_overheat_temp);
-  const hasOverheat = !Number.isNaN(overheatCfg) && !Number.isNaN(rawT2);
-  const overheatOff = overheatCfg - COIL_OVERHEAT_RELEASE_DELTA;
+  const overheatTemp = getCoilOverheatTemp(targetTemp);
+  const hasOverheat = targetMode === 'heat' && !Number.isNaN(rawT2);
+  const overheatOff = overheatTemp - COIL_OVERHEAT_RELEASE_DELTA;
   const activeHeating = targetMode === 'heat' && (!hvacAction || hvacAction === 'heating') && rawRoom < targetTemp;
   const ceilingGap = activeHeating && !Number.isNaN(rawInternal) ? rawInternal - rawRoom : 0;
 
@@ -714,7 +733,7 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
     const highByDemand = demand >= FAST_WARMUP_DELTA || (prevFan === 'high' && demand >= FAST_WARMUP_DELTA - FAN_HYSTERESIS);
     const highByHz = !Number.isNaN(hz) && ((!inStartupSurge && hz >= highHzOn) || (prevFan === 'high' && hz >= highHzOff));
     const highByCeiling = ceilingGap >= ceilingOn || (prevFan === 'high' && ceilingGap >= ceilingOff);
-    const highByCoil = hasOverheat && (rawT2 >= overheatCfg || (prevFan === 'high' && rawT2 >= overheatOff));
+    const highByCoil = hasOverheat && (rawT2 >= overheatTemp || (prevFan === 'high' && rawT2 >= overheatOff));
 
     const medByDemand = demand >= COAST_DELTA || (prevFan === 'medium' && demand >= COAST_DELTA - FAN_HYSTERESIS);
     const medByHz = !Number.isNaN(hz) && (hz >= FAN_MED_HZ || (prevFan === 'medium' && hz >= FAN_MED_HZ_RELEASE));
@@ -1405,7 +1424,9 @@ app.get('/api/config', (req, res) => res.json(state.config));
 // HTTP API: save new config, reset runtime state, and re-evaluate immediately
 app.post('/api/config', (req, res) => {
   state.config = req.body;
-  state.config.acs = state.config.acs.filter(ac => ac.entity_id);
+  state.config.acs = state.config.acs
+    .filter(ac => ac.entity_id)
+    .map(({ min_temp, max_temp, coil_overheat_temp, ...rest }) => rest);
   state.roomState = {};
   state.lastScheduleKeys = {};
   state.lastCmds = {};

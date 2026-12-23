@@ -307,14 +307,6 @@
           await this.loadConfig();
         }
 
-        getAcDefaults(entityId) {
-          const entity = this.entities.find(e => e.entity_id === entityId);
-          return {
-            min_temp: entity?.attributes?.min_temp ?? 17,
-            max_temp: entity?.attributes?.max_temp ?? 30
-          };
-        }
-
         hasTempSensor(acValue) {
           if (acValue === 'all') {
             return this.config.acs.some(ac => ac.entity_id && ac.temp_sensor);
@@ -361,13 +353,10 @@
 
         updateAc(index, field, value) {
           const ac = this.config.acs[index];
-          const numericFields = new Set(['min_temp', 'max_temp', 'heat_offset', 'temp_multiplier', 'ceiling_pool_delta', 'fan_high_hz', 'coil_overheat_temp']);
+          const numericFields = new Set(['heat_offset', 'temp_multiplier', 'ceiling_pool_delta', 'fan_high_hz']);
           ac[field] = value === '' && numericFields.has(field)
             ? ''
             : (numericFields.has(field) ? Number.parseFloat(value) : value);
-          if (field === 'entity_id') {
-            Object.assign(ac, this.getAcDefaults(value));
-          }
           this.requestUpdate();
         }
 
@@ -606,30 +595,6 @@
                         <details>
                           <summary>Advanced</summary>
                           <div class="field">
-                            <label for="acMinTemp-${i}" class="field-label">Min Temp (°C)</label>
-                            <p class="hint">Lowest target the app can set on the AC.</p>
-                            <input
-                              id="acMinTemp-${i}"
-                              type="number"
-                              step="1"
-                              required
-                              .value="${ac.min_temp ?? ''}"
-                              @change="${e => this.updateAc(i, 'min_temp', e.target.value)}"
-                            >
-                          </div>
-                          <div class="field">
-                            <label for="acMaxTemp-${i}" class="field-label">Max Temp (°C)</label>
-                            <p class="hint">Highest target the app can set on the AC.</p>
-                            <input
-                              id="acMaxTemp-${i}"
-                              type="number"
-                              step="1"
-                              required
-                              .value="${ac.max_temp ?? ''}"
-                              @change="${e => this.updateAc(i, 'max_temp', e.target.value)}"
-                            >
-                          </div>
-                          <div class="field">
                             <label for="acOffset-${i}" class="field-label">Heat Offset (°C)</label>
                             <p class="hint">Shifts the AC target relative to its own reading in heat mode (Default: -3°C).</p>
                             <div class="split-line">
@@ -659,14 +624,6 @@
                             <div class="split-line">
                               <input id="acHighHz-${i}" type="range" min="15" max="85" step="1" .value="${ac.fan_high_hz ?? 37}" @input="${e => this.updateAc(i, 'fan_high_hz', e.target.value)}">
                               <span class="hint">${ac.fan_high_hz ?? 37} Hz</span>
-                            </div>
-                          </div>
-                          <div class="field">
-                            <label for="acOverheat-${i}" class="field-label">Coil Overheat Guard (°C)</label>
-                            <p class="hint">Forces high fan and holds setpoint above this coil temp. High fan override only applies when schedule fan speed is set to Auto (Default: 46°C).</p>
-                            <div class="split-line">
-                              <input id="acOverheat-${i}" type="range" min="30" max="60" step="1" .value="${ac.coil_overheat_temp ?? 46}" @input="${e => this.updateAc(i, 'coil_overheat_temp', e.target.value)}">
-                              <span class="hint">${ac.coil_overheat_temp ?? 46}°C</span>
                             </div>
                           </div>
                         </details>
