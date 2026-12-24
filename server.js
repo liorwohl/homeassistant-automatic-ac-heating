@@ -34,7 +34,7 @@ const CMD_DEDUP_MS = 10000;                       // Ignore identical service ca
 // Temperature control thresholds (°C)
 const DEFAULT_MIN_TEMP = 17;                      // Fallback minimum AC setpoint (°C) when HA entity doesn't report min_temp
 const DEFAULT_MAX_TEMP = 30;                      // Fallback maximum AC setpoint (°C) when HA entity doesn't report max_temp
-const SAFE_MIN_TEMP_FLOOR = 16;                   // Clamp HA min_temp to at least 16°C (avoids 7-10°C frost-protect modes during coast)
+const SAFE_MIN_TEMP_FLOOR = 17;                   // Clamp HA min_temp to at least 17°C (avoids 7-16°C floors some ACs reject or treat as frost-protect)
 const SAFE_MAX_TEMP_CEILING = 30;                 // Clamp HA max_temp to at most 30°C (avoids HA's 35°C generic default)
 const FAST_WARMUP_DELTA = 1.0;                    // Blast max_temp (30°C) when room is >= this much below target
 const FAST_WARMUP_HYSTERESIS = 0.2;               // Exit fast-warmup only once room is within (1.0 - 0.2 = 0.8°C) of target
@@ -54,6 +54,7 @@ const DEFAULT_CEILING_POOL_DELTA = 8;             // Default ceiling intake vs r
 const COIL_OVERHEAT_OFFSET = 28;                  // Auto coil overheat threshold: targetTemp + 28°C (e.g. 18°C -> 46°C, 21°C -> 49°C)
 const COIL_OVERHEAT_MIN = 42;                     // Lower bound (°C) for auto coil overheat guard
 const COIL_OVERHEAT_MAX = 52;                     // Upper bound (°C) for auto coil overheat guard (below hardware high-pressure derating)
+const COIL_STEPDOWN_DELTA = 2;                    // Step setpoint down by 0.5°C every 5m during coil-hold if T2 stays >= overheatTemp + this delta
 const COIL_OVERHEAT_RELEASE_DELTA = 8;            // Hysteresis (°C) below coil overheat threshold before releasing HIGH fan
 const FAN_RANKS = { low: 0, medium: 1, high: 2 }; // Numeric order used to clamp auto fan to a block's Max Auto Fan
 
@@ -498,7 +499,7 @@ export function getSensorError(sensorId) {
 }
 
 // Calculate the AC setpoint from the room sensor (fast-warmup, coast, cruise, coil-hold, or defrost hold)
-export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true, targetFan = 'auto', maxFan = 'high') {
+export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, useSensor = true) {
   if (!acConfig.temp_sensor) {
     return targetTemp;
   }
@@ -514,14 +515,21 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const prev = state.roomState[acConfig.entity_id];
   const sameTarget = Boolean(prev && prev.targetTemp === targetTemp && prev.targetMode === targetMode);
   const rawRoom = Number.parseFloat(state.states[acConfig.temp_sensor]?.state);
-  const rawInternal = Number.parseFloat(attributes?.current_temperature);
+  let rawInternal = Number.parseFloat(attributes?.current_temperature);
   if (Number.isNaN(rawRoom) || Number.isNaN(rawInternal) || rawInternal < 5 || rawInternal > 40) {
     if (!Number.isNaN(rawRoom) && sameTarget) {
-      log(`[HOLD] ${acConfig.entity_id}: glitchy internal temp (${rawInternal}°C), holding ${prev.setpoint}°C`);
-      return prev.setpoint;
+      const coastNeedsHeat = targetMode === 'heat' && prev.modeTag === 'coast' && rawRoom <= targetTemp - COAST_HYSTERESIS;
+      if (coastNeedsHeat) {
+        log(`[WARN] ${acConfig.entity_id}: glitchy internal temp (${rawInternal}°C) during coast while room=${rawRoom}°C -> waking using last valid acTemp (${prev.internal}°C)`);
+        rawInternal = prev.internal;
+      } else {
+        log(`[HOLD] ${acConfig.entity_id}: glitchy internal temp (${rawInternal}°C), holding ${prev.setpoint}°C`);
+        return prev.setpoint;
+      }
+    } else {
+      log(`[FALLBACK] ${acConfig.entity_id}: invalid temp reading (room=${rawRoom}, internal=${rawInternal}), using ${clampedTarget}°C`);
+      return clampedTarget;
     }
-    log(`[FALLBACK] ${acConfig.entity_id}: invalid temp reading (room=${rawRoom}, internal=${rawInternal}), using ${clampedTarget}°C`);
-    return clampedTarget;
   }
 
   const base = getBaseSensorId(acConfig.entity_id);
@@ -587,6 +595,11 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
 
   const inFastWarmup = sameTarget && prev.modeTag === 'fast-warmup';
   const warmupThreshold = inFastWarmup ? FAST_WARMUP_DELTA - FAST_WARMUP_HYSTERESIS : FAST_WARMUP_DELTA;
+  const overheatTemp = getCoilOverheatTemp(targetTemp);
+  const highHzCfg = Number.parseFloat(acConfig.fan_high_hz);
+  const highHzOn = Number.isNaN(highHzCfg) ? DEFAULT_FAN_HIGH_HZ : highHzCfg;
+  const alreadyWorkingHard = (!Number.isNaN(hz) && hz >= highHzOn)
+    || (!Number.isNaN(rawT2) && rawT2 >= overheatTemp - 4);
 
   const resumingActive = !prev
     && acState?.state === targetMode
@@ -598,8 +611,8 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   let lastChange;
   let modeTag = 'cruise';
 
-  if (targetMode === 'heat' && rawError >= warmupThreshold) {
-    // Blast at maxTemp when room is >= 1.0°C below target (exit only below 0.8°C)
+  if (targetMode === 'heat' && rawError >= warmupThreshold && prev?.modeTag !== 'coil-hold' && (inFastWarmup || !alreadyWorkingHard)) {
+    // Blast at maxTemp on cold starts when room is >= 1.0°C below target (exit only below 0.8°C)
     nextSetpoint = maxTemp;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'fast-warmup';
@@ -623,10 +636,10 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       const minSinceChange = resumingActive ? RATE_LIMIT_MINUTES : Math.max(0, (now - prev.lastChange) / MINUTE_MS);
       const diff = desired - baseSetpoint;
       const holdWakeupDip = inCoastWakeup && diff < 0 && rawError > 0;
-      const holdDefrostExitUp = sameTarget && prev.modeTag === 'defrost-hold' && diff > 0;
-      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdDefrostExitUp) {
+      const holdExitUp = sameTarget && (prev.modeTag === 'defrost-hold' || prev.modeTag === 'coil-hold') && diff > 0;
+      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdExitUp) {
         nextSetpoint = baseSetpoint;
-        lastChange = holdDefrostExitUp ? now : (resumingActive ? 0 : prev.lastChange);
+        lastChange = holdExitUp ? now : (resumingActive ? 0 : prev.lastChange);
       } else {
         const delta = Math.max(-step, Math.min(step, diff));
         nextSetpoint = Number((Math.round((baseSetpoint + delta) / step) * step).toFixed(1));
@@ -635,12 +648,10 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     }
   }
 
-  // Block upward setpoint steps when coil/ceiling is saturated (also blocks fast-warmup when auto fan is capped)
-  const fanCapped = targetFan === 'auto' && (FAN_RANKS[maxFan] ?? FAN_RANKS.high) < FAN_RANKS.high;
+  // Block upward setpoint steps (and tame fast-warmup / severe coil overheat) when coil/ceiling is saturated
   if (targetMode === 'heat' && (sameTarget || resumingActive) && modeTag !== 'coast') {
     const holdSetpoint = resumingActive ? currentSetpoint : prev.setpoint;
     const holdLastChange = resumingActive ? 0 : prev.lastChange;
-    const overheatTemp = getCoilOverheatTemp(targetTemp);
     const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
     const ceilingOn = Number.isNaN(poolDeltaCfg) ? DEFAULT_CEILING_POOL_DELTA : poolDeltaCfg;
     const isSaturated = (prev?.modeTag === 'coil-hold' && isIdle)
@@ -648,10 +659,22 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
         ? (prev?.modeTag === 'coil-hold' ? rawT2 >= overheatTemp - 4 : rawT2 >= overheatTemp)
         : (prev?.modeTag === 'coil-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn));
 
-    const blockStep = modeTag === 'fast-warmup' ? fanCapped : nextSetpoint >= holdSetpoint;
-    if (isSaturated && blockStep) {
-      nextSetpoint = holdSetpoint;
-      lastChange = holdLastChange;
+    if (isSaturated) {
+      if (prev?.modeTag === 'fast-warmup') {
+        const capped = Math.min(nextSetpoint, holdSetpoint, Math.max(minTemp, Number((Math.round(rawInternal / step) * step).toFixed(1))));
+        nextSetpoint = capped;
+        lastChange = capped !== holdSetpoint ? now : holdLastChange;
+      } else if (nextSetpoint >= holdSetpoint) {
+        const severeOverheat = !Number.isNaN(rawT2) && !isIdle && rawT2 >= overheatTemp + COIL_STEPDOWN_DELTA;
+        const minSinceHoldChange = resumingActive ? RATE_LIMIT_MINUTES : Math.max(0, (now - holdLastChange) / MINUTE_MS);
+        if (severeOverheat && minSinceHoldChange >= RATE_LIMIT_MINUTES && holdSetpoint > minTemp) {
+          nextSetpoint = Number((Math.max(minTemp, holdSetpoint - step)).toFixed(1));
+          lastChange = now;
+        } else {
+          nextSetpoint = holdSetpoint;
+          lastChange = holdLastChange;
+        }
+      }
       modeTag = 'coil-hold';
     }
   }
@@ -969,7 +992,7 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   const prevRoomState = state.roomState[ac.entity_id];
   const prevMode = prevRoomState?.modeTag;
   const prevDefrostStartedAt = prevRoomState?.defrostStartedAt;
-  const effectiveTemp = getEffectiveTemp(ac, targetTemp, target.mode, target.time, !sensorError, target.fan, maxFan);
+  const effectiveTemp = getEffectiveTemp(ac, targetTemp, target.mode, target.time, !sensorError);
   const effectiveFan = getEffectiveFan(ac, target.fan, targetTemp, target.mode, !sensorError, maxFan);
   const rs = state.roomState[ac.entity_id];
   const base = getBaseSensorId(ac.entity_id);
@@ -990,25 +1013,29 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
     log(`[STATE] ${ac.entity_id}: mode ${prevMode} -> ${rs.modeTag}${durationInfo} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
   }
 
-  // Detect frozen AC internal temp sensor (heating with hot coil & low acTemp, or idle with acTemp hotter than coil)
+  // Detect frozen or out-of-range AC internal temp sensor (heating with hot coil & low acTemp, idle with acTemp hotter than coil, or glitchy <5°C/>40°C)
+  const liveAcTemp = Number.parseFloat(s.attributes?.current_temperature);
+  const stuckGlitch = target.mode === 'heat' && s.state === 'heat' && !Number.isNaN(liveAcTemp) && (liveAcTemp < 5 || liveAcTemp > 40);
   const stuckLow = target.mode === 'heat' && s.state === 'heat' && rs && !Number.isNaN(hzVal) && !Number.isNaN(t2Val)
     && hzVal >= 25 && t2Val >= 35 && rs.rawInternal <= rs.rawRoom + 2.5;
   const stuckHigh = target.mode === 'heat' && s.state === 'heat' && rs && !Number.isNaN(hzVal) && !Number.isNaN(t2Val)
     && hzVal === 0 && rs.rawInternal >= t2Val + 1.5;
-  if (stuckLow || stuckHigh) {
+  if (stuckGlitch || stuckLow || stuckHigh) {
+    const stuckVal = stuckGlitch ? liveAcTemp : rs.rawInternal;
+    const roomVal = rs?.rawRoom ?? Number.parseFloat(state.states[ac.temp_sensor]?.state);
     const prevStuck = state.stuckAcTemp[ac.entity_id];
-    if (!prevStuck || prevStuck.val !== rs.rawInternal) {
-      state.stuckAcTemp[ac.entity_id] = { val: rs.rawInternal, since: now, lastNotifiedAt: prevStuck?.lastNotifiedAt ?? 0 };
+    if (!prevStuck || prevStuck.val !== stuckVal) {
+      state.stuckAcTemp[ac.entity_id] = { val: stuckVal, since: now, lastNotifiedAt: prevStuck?.lastNotifiedAt ?? 0 };
     } else {
       const stuckMin = (now - prevStuck.since) / MINUTE_MS;
       const dueForAlert = prevStuck.lastNotifiedAt === 0 || (now - prevStuck.lastNotifiedAt) >= STUCK_AC_TEMP_MINUTES * MINUTE_MS;
       if (stuckMin >= STUCK_AC_TEMP_MINUTES && dueForAlert) {
         prevStuck.lastNotifiedAt = now;
-        log(`[WARN] ${ac.entity_id}: acTemp stuck at ${rs.rawInternal}°C for ${Math.round(stuckMin)}m (room=${rs.rawRoom}°C, t2=${t2Val}°C, hz=${hzVal})`);
+        log(`[WARN] ${ac.entity_id}: acTemp stuck at ${stuckVal}°C for ${Math.round(stuckMin)}m (room=${roomVal}°C, t2=${t2Val}°C, hz=${hzVal})`);
         actions.stuckAcTemp.push({
           entity_id: ac.entity_id,
-          acTemp: rs.rawInternal,
-          room: rs.rawRoom,
+          acTemp: stuckVal,
+          room: roomVal,
           t2: t2Val,
           hz: hzVal,
           mins: Math.round(stuckMin)
