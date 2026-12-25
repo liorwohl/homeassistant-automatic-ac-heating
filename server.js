@@ -21,6 +21,7 @@ const ALL_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 // Timing & debounce limits
 const MAX_SENSOR_AGE_HOURS = 2;                   // Mark room temp sensor as offline if no update for this many hours
+const MAX_OUTDOOR_AGE_HOURS = 4;                  // Mark outdoor temp sensor as offline if no update for this many hours
 const RATE_LIMIT_MINUTES = 5;                     // Wait at least this long between 0.5°C setpoint tweaks in cruise mode
 const COAST_WAKEUP_HOLD_MINUTES = 10;             // Hold seeded intake & block downward steps while compressor warms up after coast
 const COAST_WAKEUP_MAX_GAP = 7;                   // Cap coast-wake internal seed at room + this delta (prevents over-seeding warm/stale acTemp)
@@ -501,24 +502,20 @@ export function getEnergyInfo(acEntityId, now) {
   return ` kwh=${rawKwh}${avgW !== null && avgW > 0 ? ` (~${avgW}W)` : ''}`;
 }
 
-// Check if an external temp sensor (or weather.* entity) is missing, non-numeric, or older than 2 hours
-export function getSensorError(sensorId) {
+// Check if an external temp sensor (or weather.* entity) is missing, non-numeric, or older than maxAgeHours
+export function getSensorError(sensorId, maxAgeHours = MAX_SENSOR_AGE_HOURS) {
   const sensor = state.states[sensorId];
   const rawVal = sensorId.startsWith('weather.') ? sensor?.attributes?.temperature : sensor?.state;
   const lastTimestamp = sensor?.last_reported || sensor?.last_updated;
   const ageInHours = lastTimestamp ? (Date.now() - Date.parse(lastTimestamp)) / HOUR_MS : Infinity;
 
-  if (sensor && !Number.isNaN(Number.parseFloat(rawVal)) && ageInHours <= MAX_SENSOR_AGE_HOURS) {
+  if (sensor && !Number.isNaN(Number.parseFloat(rawVal)) && ageInHours <= maxAgeHours) {
     return null;
   }
-
-  const name = sensor?.attributes?.friendly_name || sensorId;
-  const lastUpdated = lastTimestamp
-    ? new Date(lastTimestamp).toLocaleString('en-GB', { timeZone: haTimeZone, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
-    : 'unknown';
-  const hoursAgo = Number.isFinite(ageInHours) ? ageInHours.toFixed(1) : '?';
-
-  return `${name} (state: ${rawVal ?? 'missing'}, last update: ${lastUpdated}, ${hoursAgo}h ago)`;
+  if (!sensor || Number.isNaN(Number.parseFloat(rawVal))) {
+    return rawVal ? `${rawVal[0].toUpperCase()}${rawVal.slice(1)}` : 'Missing';
+  }
+  return `Stale ${Number.isFinite(ageInHours) ? ageInHours.toFixed(1) : '?'}h (${rawVal}°C)`;
 }
 
 // Return true once a monitored AC sensor (t2 or hz) has been flagged frozen for >= STUCK_SENSOR_MINUTES
@@ -626,23 +623,20 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const inFastWarmup = sameTarget && prev.modeTag === 'fast-warmup';
   const warmupThreshold = inFastWarmup ? FAST_WARMUP_DELTA - FAST_WARMUP_HYSTERESIS : FAST_WARMUP_DELTA;
   const overheatTemp = getCoilOverheatTemp(targetTemp);
-  const highHzCfg = Number.parseFloat(acConfig.fan_high_hz);
-  const highHzOn = Number.isNaN(highHzCfg) ? DEFAULT_FAN_HIGH_HZ : highHzCfg;
-  const alreadyWorkingHard = (!Number.isNaN(hz) && hz >= highHzOn)
-    || (!Number.isNaN(rawT2) && rawT2 >= overheatTemp - 4);
 
   const resumingActive = !prev
     && acState?.state === targetMode
     && !Number.isNaN(currentSetpoint)
     && currentSetpoint > minTemp
     && currentSetpoint < maxTemp;
+  const allowFastWarmup = (!sameTarget && !resumingActive) || prev?.modeTag === 'coast' || inFastWarmup;
 
   let nextSetpoint;
   let lastChange;
   let modeTag = 'cruise';
 
-  if (targetMode === 'heat' && rawError >= warmupThreshold && prev?.modeTag !== 'coil-hold' && (inFastWarmup || !alreadyWorkingHard)) {
-    // Blast at maxTemp on cold starts when room is >= 1.0°C below target (exit only below 0.8°C)
+  if (targetMode === 'heat' && rawError >= warmupThreshold && allowFastWarmup) {
+    // Blast at maxTemp only on cold starts / coast wake when room is >= 1.0°C below target (exit only below 0.8°C)
     nextSetpoint = maxTemp;
     lastChange = prev?.setpoint !== nextSetpoint ? now : (prev?.lastChange ?? now);
     modeTag = 'fast-warmup';
@@ -666,8 +660,9 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       const minSinceChange = resumingActive ? RATE_LIMIT_MINUTES : Math.max(0, (now - prev.lastChange) / MINUTE_MS);
       const diff = desired - baseSetpoint;
       const holdWakeupDip = inCoastWakeup && diff < 0 && rawError > 0;
+      const holdPreDefrostIdle = isIdle && !Number.isNaN(rawT2) && rawT2 >= 35 && diff > 0;
       const holdExitUp = sameTarget && (prev.modeTag === 'defrost-hold' || prev.modeTag === 'coil-hold') && diff > 0;
-      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdExitUp) {
+      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdPreDefrostIdle || holdExitUp) {
         nextSetpoint = baseSetpoint;
         lastChange = holdExitUp ? now : (resumingActive ? 0 : prev.lastChange);
       } else {
@@ -934,16 +929,15 @@ function evaluateDataHealth(timeStr, now, actions) {
     trackHealth(`ac_offline:${id}`, acOffline, s?.state || 'missing', {
       debounce: OFFLINE_DEBOUNCE_MINUTES, sev: 'HIGH', icon: 'mdi:air-conditioner', entityId: id,
       title: `${name} offline`, actions: [reloadBtn(id)],
-      msg: m => `${s?.state || 'missing'} for ${m}m — cannot control AC. Tap Reload integration or check Wi-Fi; if still offline, power-cycle at breaker.`
+      msg: m => `Offline ${m}m (${s?.state || 'missing'}). Reload, check Wi-Fi, or flip breaker.`
     }, now, actions);
 
     // 2. External room temp sensor offline/stale >2h (MEDIUM, immediate)
     const roomErr = (ac.temp_sensor && target.mode !== 'off') ? getSensorError(ac.temp_sensor) : null;
-    const roomName = state.states[ac.temp_sensor]?.attributes?.friendly_name || ac.temp_sensor || 'Room sensor';
     trackHealth(`room_sensor:${id}`, Boolean(roomErr), 'err', {
       debounce: 0, sev: 'MEDIUM', icon: 'mdi:thermometer-off', entityId: ac.temp_sensor,
-      title: `${roomName} offline`, actions: ac.temp_sensor ? [reloadBtn(ac.temp_sensor)] : [],
-      msg: () => `${roomErr} — using AC internal sensor. Check battery/press button (Reload integration only if multiple Zigbee sensors dropped).`
+      title: `${name} sensor offline`, actions: ac.temp_sensor ? [reloadBtn(ac.temp_sensor)] : [],
+      msg: () => `${roomErr} — using AC temp. Check battery.`
     }, now, actions);
 
     if (acOffline || target.mode !== 'heat' || s.state !== 'heat') {
@@ -970,7 +964,7 @@ function evaluateDataHealth(timeStr, now, actions) {
     trackHealth(`ac_temp:${id}`, acGlitch || acFrozen, acTemp, {
       debounce: STUCK_SENSOR_MINUTES, resetOnChange: !acGlitch, sev: 'HIGH', icon: 'mdi:thermometer-alert', entityId: id,
       title: `${name} acTemp stuck`, actions: [restartBtn(id), reloadBtn(id)],
-      msg: m => `acTemp frozen at ${acTemp}°C for ${m}m (room=${room}°C, t2=${t2}°C, hz=${hz}). Tap Restart AC or Reload integration; if still stuck, power-cycle at breaker.`
+      msg: m => `Stuck at ${acTemp}°C for ${m}m (room ${room}, T2 ${t2}, ${hz}Hz). Restart AC, reload, or flip breaker.`
     }, now, actions);
 
     // 4. Indoor coil temp (T2) unavailable or frozen (HIGH, 20m; ignored by control once frozen)
@@ -978,8 +972,8 @@ function evaluateDataHealth(timeStr, now, actions) {
     const trulyIdle = (hz === 0 || s.attributes?.hvac_action === 'idle') && !(acTemp > room + 3);
     trackHealth(`t2:${id}`, t2Unavail || t2 < 15 || (t2 >= overheat && trulyIdle), t2Unavail ? 'unavail' : t2, {
       debounce: STUCK_SENSOR_MINUTES, resetOnChange: !t2Unavail, sev: 'HIGH', icon: 'mdi:radiator-disabled', entityId: id,
-      title: `${name} coil temp (T2) stuck`, actions: [reloadBtn(id), restartBtn(id)],
-      msg: m => `T2 ${t2Unavail ? t2S : `frozen at ${t2}°C`} for ${m}m (acTemp=${acTemp}°C, hz=${hz}) — falling back to ceiling-gap guard. Tap Reload integration or Restart AC; if still stuck, power-cycle at breaker.`
+      title: `${name} T2 stuck`, actions: [reloadBtn(id), restartBtn(id)],
+      msg: m => `${t2Unavail ? t2S : `Stuck at ${t2}°C`} for ${m}m (ceiling fallback). Reload, restart AC, or flip breaker.`
     }, now, actions);
 
     // 5. Compressor Hz unavailable or frozen (MEDIUM, 20m; ignored by control once frozen)
@@ -988,30 +982,29 @@ function evaluateDataHealth(timeStr, now, actions) {
     const hzHighCold = hz >= 25 && t2 >= 15 && t2 < 28 && t2 <= acTemp + 1.5;
     trackHealth(`hz:${id}`, hzUnavail || hzZeroHot || hzHighCold, hzUnavail ? 'unavail' : hz, {
       debounce: STUCK_SENSOR_MINUTES, resetOnChange: !hzUnavail, sev: 'MEDIUM', icon: 'mdi:sine-wave', entityId: id,
-      title: `${name} compressor Hz stuck`, actions: [reloadBtn(id), restartBtn(id)],
-      msg: m => `Hz ${hzUnavail ? hzS : `frozen at ${hz} Hz`} for ${m}m (t2=${t2}°C, acTemp=${acTemp}°C) — ignoring Hz. Tap Reload integration or Restart AC; if still stuck, power-cycle at breaker.`
+      title: `${name} Hz stuck`, actions: [reloadBtn(id), restartBtn(id)],
+      msg: m => `${hzUnavail ? hzS : `Stuck at ${hz}Hz`} for ${m}m (ignoring Hz). Reload, restart AC, or flip breaker.`
     }, now, actions);
 
     // 6. Energy counter (kWh) unavailable or frozen while heating (LOW, 20m)
     const kwhUnavail = isUnavail(kwhS);
     trackHealth(`kwh:${id}`, kwhUnavail || (!Number.isNaN(kwh) && (hz >= 20 || t2 >= 35)), kwhUnavail ? 'unavail' : kwh, {
       debounce: STUCK_SENSOR_MINUTES, resetOnChange: !kwhUnavail, sev: 'LOW', icon: 'mdi:flash-alert', entityId: id,
-      title: `${name} energy counter frozen`, actions: [reloadBtn(id)],
-      msg: m => `Energy ${kwhUnavail ? kwhS : `stuck at ${kwh} kWh`} for ${m}m while heating (hz=${hz}, t2=${t2}°C) — heating unaffected. Tap Reload integration (no AC reboot needed).`
+      title: `${name} kWh frozen`, actions: [reloadBtn(id)],
+      msg: m => `${kwhUnavail ? kwhS : `Stuck at ${kwh} kWh`} for ${m}m (heating OK). Reload integration.`
     }, now, actions);
   }
 
-  // 7. Outdoor temp sensor offline/stale >2h (LOW, immediate)
+  // 7. Outdoor temp sensor offline/stale >4h (LOW, immediate)
   const outId = state.config.outdoor_temp;
-  const outErr = outId ? getSensorError(outId) : null;
+  const outErr = outId ? getSensorError(outId, MAX_OUTDOOR_AGE_HOURS) : null;
   if (outErr) {
     state.outdoorTrend = null;
   }
-  const outName = state.states[outId]?.attributes?.friendly_name || outId || 'Outdoor sensor';
   trackHealth('outdoor_temp', Boolean(outErr), 'err', {
     debounce: 0, sev: 'LOW', icon: 'mdi:weather-cloudy-alert', entityId: outId,
-    title: `${outName} offline`, actions: outId ? [reloadBtn(outId)] : [],
-    msg: () => `${outErr} — heating unaffected (trend paused). Check battery/press button or tap Reload integration.`
+    title: 'Outdoor temp offline', actions: outId ? [reloadBtn(outId)] : [],
+    msg: () => `${outErr} — heating OK. Check battery.`
   }, now, actions);
 }
 
@@ -1379,7 +1372,7 @@ function dispatchActions(ws, actions, timeStr) {
   for (const alert of actions.healthAlerts) {
     const meta = HEALTH_SEVERITY[alert.severity] || HEALTH_SEVERITY.MEDIUM;
     callService(ws, 'notify', 'notify', null, {
-      title: `${meta.emoji} [${alert.severity}] ${alert.title} (${timeStr})`,
+      title: `${meta.emoji} (${timeStr}) [${alert.severity}] ${alert.title}`,
       message: alert.message,
       data: {
         tag: alert.tag,

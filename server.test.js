@@ -384,29 +384,31 @@ describe('getEffectiveTemp', () => {
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
   });
 
-  it('does not trigger 30°C fast-warmup from cruise when compressor is already running hard or coil is warm', () => {
+  it('never triggers 30°C fast-warmup from active cruise (even on low-Hz pre-defrost ramp-down) and holds upward steps during 0 Hz hot-coil pauses', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -3, temp_multiplier: 5 };
     state.states[SENSOR_ID].state = '17.52';
-    state.states[AC_ID].attributes.current_temperature = 23.5;
-    state.states[HZ_ID] = { state: '60' };
-    state.states[T2_ID] = { state: '35.5' };
+    state.states[AC_ID].attributes.current_temperature = 26.5;
+    state.states[HZ_ID] = { state: '55' };
+    state.states[T2_ID] = { state: '44.5' };
     getEffectiveTemp(ac, 18.5, 'heat', '08:30');
-    state.roomState[AC_ID].setpoint = 28.5;
+    state.roomState[AC_ID].setpoint = 26;
     state.roomState[AC_ID].lastTick = Date.now() - 3 * 60000;
     state.roomState[AC_ID].lastChange = Date.now() - 10 * 60000;
 
-    // Room dips to 17.50°C (-1.0°C) while already at 73 Hz / T2=46.0°C (just under 46.5°C coil-hold) -> stays in cruise, no 30°C blast
-    state.states[SENSOR_ID].state = '17.5';
-    state.states[HZ_ID] = { state: '73' };
-    state.states[T2_ID] = { state: '46.0' };
-    const sp = getEffectiveTemp(ac, 18.5, 'heat', '08:30');
-    assert.ok(sp < 30, `expected cruise setpoint < 30°C, got ${sp}`);
+    // Pre-defrost ramp-down (20 Hz, T2=30.5°C) while room is -1.23°C below target -> stays in cruise (no 30°C blast)
+    state.states[SENSOR_ID].state = '17.27';
+    state.states[HZ_ID] = { state: '20' };
+    state.states[T2_ID] = { state: '30.5' };
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), 26.5);
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
 
-    // Also blocks fast-warmup when Hz is moderate (26 Hz) but coil is already warm (>= overheatTemp - 4 = 42.5°C)
-    state.states[HZ_ID] = { state: '26' };
-    state.states[T2_ID] = { state: '43.0' };
-    assert.ok(getEffectiveTemp(ac, 18.5, 'heat', '08:30') < 30);
+    // Brief 0 Hz / idle pause with hot coil (T2=44.5°C) in cruise -> holds 26.5°C instead of stepping up before defrost
+    state.roomState[AC_ID].lastTick = Date.now() - 6 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 6 * 60000;
+    state.states[HZ_ID] = { state: '0' };
+    state.states[AC_ID].attributes.hvac_action = 'idle';
+    state.states[T2_ID] = { state: '44.5' };
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), 26.5);
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
   });
 
@@ -1062,9 +1064,10 @@ describe('getSensorError', () => {
     assert.equal(getSensorError(SENSOR_ID), null);
   });
 
-  it('returns error string when sensor is stale (>2h) or unavailable', () => {
+  it('returns error string when sensor is stale (>maxAgeHours) or unavailable', () => {
     state.states[SENSOR_ID].last_reported = new Date(Date.now() - 3 * 3600000).toISOString();
     assert.ok(getSensorError(SENSOR_ID));
+    assert.equal(getSensorError(SENSOR_ID, 4), null);
 
     state.states[SENSOR_ID].last_reported = new Date().toISOString();
     state.states[SENSOR_ID].state = 'unavailable';
@@ -1248,7 +1251,7 @@ describe('evaluateLogic', () => {
     const setTemp1 = sent.find(m => m.domain === 'climate' && m.service === 'set_temperature');
     assert.equal(setTemp1.service_data.temperature, 17);
     assert.equal(getAlerts().length, 1);
-    assert.match(getAlerts()[0].service_data.title, /\[MEDIUM\] Livingroom Temp offline/);
+    assert.match(getAlerts()[0].service_data.title, /\[MEDIUM\] Livingroom AC sensor offline/);
     assert.equal(getAlerts()[0].service_data.data.channel, 'ac_health_medium');
 
     // Immediate re-eval does not spam
@@ -1500,7 +1503,7 @@ describe('evaluateLogic', () => {
     assert.equal(getStuckAlerts().length, 1);
     assert.equal(getStuckAlerts()[0].service_data.data.channel, 'ac_health_high');
     assert.match(getStuckAlerts()[0].service_data.title, /\[HIGH\] Livingroom AC acTemp stuck/);
-    assert.match(getStuckAlerts()[0].service_data.message, /acTemp frozen at 20°C/);
+    assert.match(getStuckAlerts()[0].service_data.message, /Stuck at 20°C for 20m/);
 
     // 10 minutes after first alert -> does NOT re-alert yet
     state.healthAlerts[key].since = Date.now() - 30 * 60000;
@@ -1545,7 +1548,7 @@ describe('evaluateLogic', () => {
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(getStuckAlerts().length, 4);
-    assert.match(getStuckAlerts()[3].service_data.message, /acTemp frozen at 59°C/);
+    assert.match(getStuckAlerts()[3].service_data.message, /Stuck at 59°C for 21m/);
   });
 
   it('monitors frozen T2, Hz, kWh, and stale outdoor temp in unified health checks with severity, 20m repeat, control fallback, and auto-clear', () => {
@@ -1575,7 +1578,7 @@ describe('evaluateLogic', () => {
     evaluateLogic(fakeWs);
     assert.equal(state.outdoorTrend, null);
     assert.equal(alertsFor('outdoor_temp').length, 1);
-    assert.match(alertsFor('outdoor_temp')[0].service_data.title, /\[LOW\] Outdoor Temp offline/);
+    assert.match(alertsFor('outdoor_temp')[0].service_data.title, /\[LOW\] Outdoor temp offline/);
     assert.equal(alertsFor('outdoor_temp')[0].service_data.data.channel, 'ac_health_low');
     assert.equal(alertsFor(`t2:${AC_ID}`).length, 0);
     assert.equal(alertsFor(`kwh:${AC_ID}`).length, 0);
@@ -1587,11 +1590,11 @@ describe('evaluateLogic', () => {
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(alertsFor(`t2:${AC_ID}`).length, 1);
-    assert.match(alertsFor(`t2:${AC_ID}`)[0].service_data.title, /\[HIGH\] Livingroom AC coil temp \(T2\) stuck/);
+    assert.match(alertsFor(`t2:${AC_ID}`)[0].service_data.title, /\[HIGH\] Livingroom AC T2 stuck/);
     assert.equal(alertsFor(`t2:${AC_ID}`)[0].service_data.data.channel, 'ac_health_high');
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise'); // frozen T2=10 ignored (not trapped in defrost-hold)
     assert.equal(alertsFor(`kwh:${AC_ID}`).length, 1);
-    assert.match(alertsFor(`kwh:${AC_ID}`)[0].service_data.title, /\[LOW\] Livingroom AC energy counter frozen/);
+    assert.match(alertsFor(`kwh:${AC_ID}`)[0].service_data.title, /\[LOW\] Livingroom AC kWh frozen/);
     assert.equal(alertsFor(`kwh:${AC_ID}`)[0].service_data.data.channel, 'ac_health_low');
 
     // kWh starts moving again (123.45 -> 123.46) -> clears kWh notification immediately
@@ -1614,7 +1617,7 @@ describe('evaluateLogic', () => {
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(alertsFor(`hz:${AC_ID}`).length, 1);
-    assert.match(alertsFor(`hz:${AC_ID}`)[0].service_data.title, /\[MEDIUM\] Livingroom AC compressor Hz stuck/);
+    assert.match(alertsFor(`hz:${AC_ID}`)[0].service_data.title, /\[MEDIUM\] Livingroom AC Hz stuck/);
     assert.equal(alertsFor(`hz:${AC_ID}`)[0].service_data.data.channel, 'ac_health_medium');
   });
 
