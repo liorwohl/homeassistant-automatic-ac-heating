@@ -79,6 +79,7 @@ export const state = {
   states: {},
   roomState: {},
   energyState: {},
+  copStats: {},               // Hourly rolling COP/cycle telemetry per AC
   outdoorTrend: null,
   lastScheduleKeys: {},
   pendingFanTimers: {},
@@ -300,6 +301,11 @@ export function describeStateChange(entityId, oldState, newState) {
     if (oldSwing !== newSwing) {
       diffs.push(`swing ${oldSwing}->${newSwing}`);
     }
+    const oldAction = oldState?.attributes?.hvac_action ?? 'none';
+    const newAction = newState?.attributes?.hvac_action ?? 'none';
+    if (oldAction !== newAction) {
+      diffs.push(`action ${oldAction}->${newAction}`);
+    }
     return diffs.length ? diffs.join(', ') : null;
   }
 
@@ -307,6 +313,23 @@ export function describeStateChange(entityId, oldState, newState) {
     return null;
   }
   return `${oldState?.state ?? 'none'}->${newState?.state ?? 'none'}`;
+}
+
+// Format live telemetry context for climate hvac_action change events
+function formatClimateContext(entityId, s) {
+  const ac = state.config.acs.find(a => a.entity_id === entityId);
+  const base = getBaseSensorId(entityId);
+  const hz = state.states[`${base}_compressor_frequency`]?.state;
+  const t2 = state.states[`${base}_indoor_coil_temperature`]?.state;
+  const parts = [
+    s?.attributes?.temperature !== undefined ? `sp=${s.attributes.temperature}°C` : '',
+    s?.attributes?.current_temperature !== undefined ? `acTemp=${s.attributes.current_temperature}°C` : '',
+    ac?.temp_sensor && state.states[ac.temp_sensor] ? `room=${state.states[ac.temp_sensor].state}°C` : '',
+    hz !== undefined ? `hz=${hz}` : '',
+    t2 !== undefined ? `t2=${t2}°C` : '',
+    state.roomState[entityId]?.modeTag ? `mode=${state.roomState[entityId].modeTag}` : ''
+  ].filter(Boolean);
+  return parts.length ? ` (${parts.join(' ')})` : '';
 }
 
 // Check if an identical service call was already sent within CMD_DEDUP_MS
@@ -501,6 +524,93 @@ export function getEnergyInfo(acEntityId, now) {
     state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW: null, hasDirectPower: false };
   }
   return ` kwh=${rawKwh}${avgW !== null && avgW > 0 ? ` (~${avgW}W)` : ''}`;
+}
+
+// Accumulate time-weighted hourly COP/cycle stats per AC and log a [COP] summary every hour
+export function recordCopTick(ac, s, rs, hz, t2, now, targetTemp) {
+  const id = ac.entity_id;
+  const rawKwh = Number.parseFloat(state.states[`${getBaseSensorId(id)}_total_energy_consumption`]?.state);
+  const curAction = s.attributes?.hvac_action || (!Number.isNaN(hz) ? (hz > 0 ? 'heating' : 'idle') : 'unknown');
+  const inDefrost = rs?.modeTag === 'defrost-hold' || curAction === 'defrosting';
+  const fresh = () => ({
+    startTs: now, lastTs: now, startKwh: rawKwh, lastAction: curAction,
+    runMs: 0, idleMs: 0, defMs: 0, highHzMs: 0, cycles: 0,
+    hzSum: 0, hzMs: 0, hzMax: 0, t2Sum: 0, t2Ms: 0, t2Max: -Infinity,
+    gapSum: 0, gapMs: 0, roomSum: 0, roomMs: 0
+  });
+
+  const st = state.copStats[id];
+  if (!st) {
+    state.copStats[id] = fresh();
+    return;
+  }
+
+  const dt = Math.max(0, Math.min(now - st.lastTs, 5 * MINUTE_MS));
+  st.lastTs = now;
+  if (Number.isNaN(st.startKwh) && !Number.isNaN(rawKwh)) {
+    st.startKwh = rawKwh;
+  }
+  if (st.lastAction === 'heating' && curAction === 'idle' && rs && rs.modeTag !== 'coast' && !inDefrost) {
+    st.cycles++;
+  }
+  st.lastAction = curAction;
+
+  const rawRoom = rs?.rawRoom ?? Number.parseFloat(state.states[ac.temp_sensor]?.state);
+  const rawInternal = rs?.rawInternal ?? Number.parseFloat(s.attributes?.current_temperature);
+  if (!Number.isNaN(rawRoom)) {
+    st.roomSum += rawRoom * dt;
+    st.roomMs += dt;
+  }
+  if (inDefrost) {
+    st.defMs += dt;
+  } else if (curAction === 'heating' || (!Number.isNaN(hz) && hz > 0)) {
+    st.runMs += dt;
+    if (!Number.isNaN(hz)) {
+      st.hzSum += hz * dt;
+      st.hzMs += dt;
+      st.hzMax = Math.max(st.hzMax, hz);
+      if (hz >= CRUISE_MAX_STEPUP_HZ) { st.highHzMs += dt; }
+    }
+    if (!Number.isNaN(t2)) {
+      st.t2Sum += t2 * dt;
+      st.t2Ms += dt;
+      st.t2Max = Math.max(st.t2Max, t2);
+    }
+    if (!Number.isNaN(rawRoom) && !Number.isNaN(rawInternal)) {
+      st.gapSum += (rawInternal - rawRoom) * dt;
+      st.gapMs += dt;
+    }
+  } else {
+    st.idleMs += dt;
+  }
+
+  const elapsedMs = now - st.startTs;
+  if (elapsedMs < HOUR_MS) {
+    return;
+  }
+
+  const toM = ms => Math.round(ms / MINUTE_MS);
+  const hiM = toM(st.highHzMs);
+  const metrics = [
+    st.hzMs > 0 ? `hz=${Math.round(st.hzSum / st.hzMs)}/${st.hzMax}${hiM > 0 ? `(>=${CRUISE_MAX_STEPUP_HZ}:${hiM}m)` : ''}` : '',
+    st.t2Ms > 0 ? `t2=${(st.t2Sum / st.t2Ms).toFixed(1)}/${st.t2Max.toFixed(1)}°C` : '',
+    st.gapMs > 0 ? `gap=${(st.gapSum / st.gapMs).toFixed(1)}°C` : '',
+    st.roomMs > 0 ? `room=${(st.roomSum / st.roomMs).toFixed(2)}/${targetTemp}°C` : ''
+  ].filter(Boolean).join(' ');
+  const dKwh = !Number.isNaN(rawKwh) && !Number.isNaN(st.startKwh) ? Math.max(0, rawKwh - st.startKwh) : NaN;
+  const outVal = getOutdoorTemp();
+  const energy = [
+    !Number.isNaN(dKwh) ? `+${dKwh.toFixed(2)}kWh (${Math.round((dKwh / (elapsedMs / HOUR_MS)) * 1000)}W)` : '',
+    !Number.isNaN(outVal) ? `out=${outVal}°C` : ''
+  ].filter(Boolean).join(' ');
+  const summary = [
+    `${toM(elapsedMs)}m run=${toM(st.runMs)}m idle=${toM(st.idleMs)}m def=${toM(st.defMs)}m cycles=${st.cycles}`,
+    metrics,
+    energy
+  ].filter(Boolean).join(' | ');
+  log(`[COP] ${id}: ${summary}`);
+
+  state.copStats[id] = fresh();
 }
 
 // Check if an external temp sensor (or weather.* entity) is missing, non-numeric, or older than maxAgeHours
@@ -1014,6 +1124,7 @@ function evaluateDataHealth(timeStr, now, actions) {
 function shutdownActiveAcs(ws, reason, timeStr, isHeartbeat) {
   state.lastScheduleKeys = {};
   state.roomState = {};
+  state.copStats = {};
   state.presetNotified.clear();
   for (const key of Object.keys(state.healthAlerts)) {
     clearHealthAlert(key, null, ws);
@@ -1126,6 +1237,7 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   if (target.mode === 'off') {
     delete state.lastScheduleKeys[ac.entity_id];
     delete state.roomState[ac.entity_id];
+    delete state.copStats[ac.entity_id];
     state.presetNotified.delete(ac.entity_id);
     if (s.state !== 'off') {
       log(`[DECISION] ${ac.entity_id}: scheduled off (${target.time}), currently ${s.state} -> turn_off`);
@@ -1149,13 +1261,18 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   const base = getBaseSensorId(ac.entity_id);
   const hzVal = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
   const t2Val = Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
+  const t3Val = Number.parseFloat(state.states[base + '_outdoor_coil_temperature']?.state);
   const hzInfo = Number.isNaN(hzVal) ? '' : ` hz=${hzVal}`;
   const t2Info = Number.isNaN(t2Val) ? '' : ` t2=${t2Val}°C`;
+  const t3Info = Number.isNaN(t3Val) ? '' : ` t3=${t3Val}°C`;
   const energyInfo = getEnergyInfo(ac.entity_id, now);
   const actionInfo = s.attributes.hvac_action ? ` action=${s.attributes.hvac_action}` : '';
   const sensorInfo = (rs
     ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
-    : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + hzInfo + t2Info + actionInfo + energyInfo;
+    : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + hzInfo + t2Info + t3Info + actionInfo + energyInfo;
+  if (target.mode === 'heat' && s.state === 'heat') {
+    recordCopTick(ac, s, rs, hzVal, t2Val, now, targetTemp);
+  }
 
   if (rs && prevMode && prevMode !== rs.modeTag) {
     const durationInfo = prevMode === 'defrost-hold' && prevDefrostStartedAt
@@ -1518,7 +1635,10 @@ function connectWebSocket() {
         if (!diff) {
           return;
         }
-        log(`[EVENT] ${entityId}: ${diff}`);
+        const ctx = entityId.startsWith('climate.') && oldState?.attributes?.hvac_action !== newState?.attributes?.hvac_action
+          ? formatClimateContext(entityId, newState)
+          : '';
+        log(`[EVENT] ${entityId}: ${diff}${ctx}`);
         clearTimeout(evaluateTimeout);
         evaluateTimeout = setTimeout(() => {
           evaluateLogic(ws);
@@ -1556,6 +1676,7 @@ app.post('/api/config', (req, res) => {
   state.config = req.body;
   state.config.acs = state.config.acs.filter(ac => ac.entity_id);
   state.roomState = {};
+  state.copStats = {};
   state.lastScheduleKeys = {};
   state.lastCmds = {};
   state.windowOpenSince = {};

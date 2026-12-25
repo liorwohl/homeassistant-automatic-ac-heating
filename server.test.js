@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { describeStateChange, getEffectiveTemp, getEffectiveFan, getTargetBlock, getSensorError, getEnergyInfo, updateOutdoorTrend, handleNotificationAction, saveAwayState, loadAwayState, evaluateLogic, state } from './server.js';
+import { describeStateChange, getEffectiveTemp, getEffectiveFan, getTargetBlock, getSensorError, getEnergyInfo, recordCopTick, updateOutdoorTrend, handleNotificationAction, saveAwayState, loadAwayState, evaluateLogic, state } from './server.js';
 
 const AC_ID = 'climate.152832117696006_climate';
 const AC2_ID = 'climate.153931629323181_climate';
@@ -25,6 +25,7 @@ function resetState() {
   state.lastCmds = {};
   state.roomState = {};
   state.energyState = {};
+  state.copStats = {};
   state.outdoorTrend = null;
   state.lastScheduleKeys = {};
   state.presetNotified = new Set();
@@ -79,6 +80,13 @@ describe('describeStateChange', () => {
 
     const unavail = { state: 'unavailable', attributes: {} };
     assert.equal(describeStateChange(AC_ID, oldState, unavail), 'mode heat->unavailable, temp 17->none, fan auto->none, swing off->none');
+  });
+
+  it('reports climate hvac_action changes (heating/idle/defrosting) immediately', () => {
+    const heating = { state: 'heat', attributes: { temperature: 21, fan_mode: 'medium', hvac_action: 'heating' } };
+    const idle = { state: 'heat', attributes: { temperature: 21, fan_mode: 'medium', hvac_action: 'idle' } };
+    assert.equal(describeStateChange(AC_ID, heating, idle), 'action heating->idle');
+    assert.equal(describeStateChange(AC_ID, idle, heating), 'action idle->heating');
   });
 
   it('ignores unchanged non-climate states and reports actual changes', () => {
@@ -1042,6 +1050,54 @@ describe('getEnergyInfo', () => {
     // 20 minutes later with unchanged kWh while still heating -> drops stale (~800W)
     assert.equal(getEnergyInfo(AC_ID, t0 + 35 * 60000), ' kwh=123.65');
     assert.equal(state.energyState[AC_ID].avgW, null);
+  });
+});
+
+describe('recordCopTick', () => {
+  beforeEach(resetState);
+
+  it('tracks cruise short-cycles, run/idle/defrost time, Hz/T2 peaks, ceiling gap, and resets after 60m', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID };
+    const s = state.states[AC_ID];
+    const t0 = Date.now();
+    const rsCruise = { rawRoom: 17.8, rawInternal: 24.5, modeTag: 'cruise' };
+
+    // Init bucket at t0 (heating)
+    recordCopTick(ac, s, rsCruise, 37, 41, t0, 18);
+    assert.equal(state.copStats[AC_ID].cycles, 0);
+
+    // +3m heating at 56 Hz, T2=44°C
+    recordCopTick(ac, s, rsCruise, 56, 44, t0 + 3 * 60000, 18);
+    assert.equal(state.copStats[AC_ID].hzMax, 56);
+    assert.equal(state.copStats[AC_ID].t2Max, 44);
+    assert.equal(state.copStats[AC_ID].highHzMs, 3 * 60000);
+
+    // +2m Midea cuts out in cruise (heating -> idle) -> increments cycles to 1
+    s.attributes.hvac_action = 'idle';
+    recordCopTick(ac, s, rsCruise, 0, 34, t0 + 5 * 60000, 18);
+    assert.equal(state.copStats[AC_ID].cycles, 1);
+    assert.equal(state.copStats[AC_ID].idleMs, 2 * 60000);
+
+    // +2m intentional coast idle must NOT increment cycles
+    s.attributes.hvac_action = 'heating';
+    recordCopTick(ac, s, rsCruise, 26, 37, t0 + 7 * 60000, 18);
+    s.attributes.hvac_action = 'idle';
+    recordCopTick(ac, s, { ...rsCruise, modeTag: 'coast' }, 0, 22, t0 + 9 * 60000, 18);
+    assert.equal(state.copStats[AC_ID].cycles, 1);
+
+    // Defrost (81 Hz, -15°C) counts as defMs and does NOT pollute heating hzMax or t2Max
+    s.attributes.hvac_action = 'heating';
+    recordCopTick(ac, s, { ...rsCruise, modeTag: 'defrost-hold' }, 81, -15, t0 + 12 * 60000, 18);
+    assert.equal(state.copStats[AC_ID].defMs, 3 * 60000);
+    assert.equal(state.copStats[AC_ID].hzMax, 56);
+
+    // Reaches 60m mark -> logs [COP] summary and resets bucket
+    state.states['sensor.152832117696006_total_energy_consumption'].state = '123.85';
+    state.copStats[AC_ID].startTs = t0 - 50 * 60000;
+    recordCopTick(ac, s, rsCruise, 26, 36, t0 + 13 * 60000, 18);
+    assert.equal(state.copStats[AC_ID].cycles, 0);
+    assert.equal(state.copStats[AC_ID].runMs, 0);
+    assert.equal(state.copStats[AC_ID].startKwh, 123.85);
   });
 });
 
