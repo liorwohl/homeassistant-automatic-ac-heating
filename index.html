@@ -291,20 +291,34 @@
 
         static properties = {
           config: { type: Object },
-          entities: { type: Array }
+          entities: { type: Array },
+          logs: { type: Array }
         };
 
         constructor() {
           super();
           this.config = { acs: [], windows: [], master: '', guest: '', zone: '', outdoor_temp: '', schedule: [] };
           this.entities = [];
+          this.logs = [];
         }
 
         async connectedCallback() {
           super.connectedCallback();
-          const entitiesResponse = await fetch('api/entities');
-          this.entities = await entitiesResponse.json();
+          const [entitiesRes, logsRes] = await Promise.all([fetch('api/entities'), fetch('api/logs')]);
+          this.entities = await entitiesRes.json();
+          this.logs = logsRes.ok ? await logsRes.json() : [];
           await this.loadConfig();
+        }
+
+        async downloadLog(file) {
+          const res = await fetch(`api/logs/download?file=${encodeURIComponent(file)}`);
+          if (!res.ok) { return; }
+          const url = URL.createObjectURL(await res.blob());
+          const a = Object.assign(document.createElement('a'), { href: url, download: file.replace(/\.log$/, '.txt') });
+          document.body.append(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
         }
 
         hasTempSensor(acValue) {
@@ -807,9 +821,17 @@
               </div>
             </form>
 
-            <p>
-              <a href="./api/logs">See last 7 days logs here</a>
-            </p>
+            <div class="form-group" style="margin-top: 1.15rem">
+              <h3>Logs (Last 7 Days)</h3>
+              ${this.logs.length
+                ? this.logs.map(({ file, sizeKB }) => html`
+                    <div class="line">
+                      <a href="#" @click="${e => { e.preventDefault(); this.downloadLog(file); }}">${file}</a>
+                      <span class="hint">(${sizeKB} KB)</span>
+                    </div>
+                  `)
+                : html`<p class="hint">No logs yet</p>`}
+            </div>
           `;
         }
       }

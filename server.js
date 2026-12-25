@@ -1581,19 +1581,18 @@ app.post('/api/toggleEntity', (req, res) => {
   res.json({ success: true });
 });
 
-// HTTP API: HTML page listing the last 7 daily log files
+// HTTP API: list the last 7 daily log files
 app.get('/api/logs', (req, res) => {
   const files = fs.existsSync(LOG_DIR)
     ? fs.readdirSync(LOG_DIR).filter(f => /^\d{4}-\d{2}-\d{2}\.log$/.test(f)).sort().reverse().slice(0, 7)
     : [];
-  const items = files.map(f => {
-    const sizeKB = (fs.statSync(path.join(LOG_DIR, f)).size / 1024).toFixed(1);
-    return `<li><a href="logs/download?file=${f}" download="${f}">${f}</a> (${sizeKB} KB)</li>`;
-  }).join('');
-  res.type('html').send(`<html><body><h2>AC Logs (Last 7 Days)</h2><ul>${items || '<li>No logs yet</li>'}</ul></body></html>`);
+  res.json(files.map(file => ({
+    file,
+    sizeKB: (fs.statSync(path.join(LOG_DIR, file)).size / 1024).toFixed(1)
+  })));
 });
 
-// HTTP API: download a specific daily log file
+// HTTP API: serve a specific daily log file as plain text for Blob download
 app.get('/api/logs/download', (req, res) => {
   const { file } = req.query;
   if (!file || !/^\d{4}-\d{2}-\d{2}\.log$/.test(file)) {
@@ -1603,7 +1602,7 @@ app.get('/api/logs/download', (req, res) => {
   if (!fs.existsSync(fullPath)) {
     return res.status(404).send('Not found');
   }
-  res.download(fullPath, file);
+  res.type('text/plain').sendFile(fullPath);
 });
 
 // Start server only when run directly (skipped when imported by tests)
