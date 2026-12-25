@@ -1,0 +1,46 @@
+name: Bump Version
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    if: github.actor != 'github-actions[bot]'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bump version
+        id: bump
+        run: |
+          NEW_VERSION=$(node --input-type=module << 'EOF'
+          import fs from 'node:fs';
+
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const parts = pkg.version.split('.');
+          parts[2] = String(Number.parseInt(parts[2], 10) + 1);
+          pkg.version = parts.join('.');
+          fs.writeFileSync('package.json', `${JSON.stringify(pkg, null, 2)}\n`);
+
+          let yaml = fs.readFileSync('config.yaml', 'utf8');
+          yaml = yaml.replace(/version:\s*.*/, `version: "${pkg.version}"`);
+          fs.writeFileSync('config.yaml', yaml);
+
+          console.log(pkg.version);
+          EOF
+          )
+          echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+          echo "✅ Auto-bumped version to $NEW_VERSION"
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add package.json config.yaml
+          git commit -m "chore: bump version to ${{ steps.bump.outputs.version }} [skip ci]"
+          git push
