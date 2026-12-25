@@ -44,6 +44,7 @@ const COAST_DELTA = 0.3;                          // Drop to min_temp (17°C) on
 const COAST_HYSTERESIS = 0.2;                     // Exit coast only once room drops this much below target (prevents short-cycling)
 const OUTDOOR_TREND_DELTA = 0.5;                  // Outdoor temp change (°C) required to flip trend up/down (ignores jitter)
 const CRUISE_DEADBAND_RATIO = 0.7;                // Require desired setpoint to move >= 0.7 * step (0.35°C) before stepping in cruise
+const CRUISE_MAX_STEPUP_HZ = 55;                  // Block upward cruise setpoint steps when compressor is already >= this Hz (protects COP)
 
 // Auto fan speed defaults (can be overridden per AC in UI; ignored if entity has no hz or t2)
 const FAN_HYSTERESIS = 0.2;                       // Buffer (°C) before stepping auto fan down on room-temp demand
@@ -661,8 +662,9 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       const diff = desired - baseSetpoint;
       const holdWakeupDip = inCoastWakeup && diff < 0 && rawError > 0;
       const holdPreDefrostIdle = isIdle && !Number.isNaN(rawT2) && rawT2 >= 35 && diff > 0;
+      const holdHighHz = targetMode === 'heat' && !Number.isNaN(hz) && hz >= CRUISE_MAX_STEPUP_HZ && diff > 0;
       const holdExitUp = sameTarget && (prev.modeTag === 'defrost-hold' || prev.modeTag === 'coil-hold') && diff > 0;
-      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdPreDefrostIdle || holdExitUp) {
+      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdPreDefrostIdle || holdHighHz || holdExitUp) {
         nextSetpoint = baseSetpoint;
         lastChange = holdExitUp ? now : (resumingActive ? 0 : prev.lastChange);
       } else {

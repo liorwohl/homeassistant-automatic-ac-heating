@@ -412,6 +412,35 @@ describe('getEffectiveTemp', () => {
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
   });
 
+  it('blocks upward cruise setpoint steps when compressor is already >= 55 Hz while still allowing downward steps', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -3, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '17.6';
+    state.states[AC_ID].attributes.current_temperature = 26.5;
+    state.states[HZ_ID] = { state: '45' };
+    state.states[T2_ID] = { state: '44.5' };
+    getEffectiveTemp(ac, 18.5, 'heat', '08:30');
+    state.roomState[AC_ID].setpoint = 26;
+    state.roomState[AC_ID].lastTick = Date.now() - 10 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 10 * 60000;
+
+    // Compressor at 55 Hz with T2=45°C (below 46.5°C coil-hold) -> holds 26°C instead of stepping up into 65-73 Hz
+    state.states[HZ_ID] = { state: '55' };
+    state.states[T2_ID] = { state: '45' };
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), 26);
+    assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+
+    // Drops below 55 Hz (45 Hz) -> allowed to step up to 26.5°C
+    state.states[HZ_ID] = { state: '45' };
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), 26.5);
+
+    // Still allows downward steps even at >= 55 Hz when room warms near target
+    state.roomState[AC_ID].lastTick = Date.now() - 20 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 10 * 60000;
+    state.states[SENSOR_ID].state = '18.4';
+    state.states[HZ_ID] = { state: '57' };
+    assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), 26);
+  });
+
   it('actively steps setpoint down by 0.5°C every 5 minutes during coil-hold when T2 >= overheatTemp + 2°C', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -3, temp_multiplier: 5 };
     state.states[SENSOR_ID].state = '17.58';
