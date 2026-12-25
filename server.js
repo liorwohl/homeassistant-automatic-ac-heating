@@ -24,7 +24,8 @@ const MAX_SENSOR_AGE_HOURS = 2;                   // Mark room temp sensor as of
 const RATE_LIMIT_MINUTES = 5;                     // Wait at least this long between 0.5°C setpoint tweaks in cruise mode
 const COAST_WAKEUP_HOLD_MINUTES = 10;             // Hold seeded intake & block downward steps while compressor warms up after coast
 const COAST_WAKEUP_MAX_GAP = 7;                   // Cap coast-wake internal seed at room + this delta (prevents over-seeding warm/stale acTemp)
-const STUCK_AC_TEMP_MINUTES = 20;                 // Alert (and repeat every X min) if AC internal temp freezes at an impossible reading
+const STUCK_SENSOR_MINUTES = 20;                  // Wait this long before flagging/ignoring a frozen AC sensor (acTemp, T2, Hz, kWh)
+const HEALTH_ALERT_REPEAT_MINUTES = 20;           // Repeat active health notifications every X minutes until recovered
 const HEARTBEAT_MINUTES = 15;                     // How often to print a full status summary to the logs
 const OFFLINE_DEBOUNCE_MINUTES = 5;               // Wait this long before alerting that an AC is offline
 const WINDOW_DEBOUNCE_MINUTES = 3;                // Window must stay open this long before turning off ACs
@@ -63,6 +64,13 @@ const DEFROST_DROP_DELTA = 4;                     // Freeze setpoint/fan if AC i
 const T2_DEFROST_DROP_DELTA = 8;                  // Freeze setpoint/fan immediately if indoor coil temp (T2) drops by this much
 const T2_DEFROST_MAX_TEMP = 28;                   // Require T2 below this temp for drop-based defrost hold (avoids fan-up false traps)
 
+// Notification styling by severity (separate Android channels so HIGH/MEDIUM/LOW keep their own priority)
+const HEALTH_SEVERITY = {
+  HIGH: { emoji: '🔴', importance: 'high', color: '#ff3b30', channel: 'ac_health_high' },
+  MEDIUM: { emoji: '🟠', importance: 'default', color: '#ff9800', channel: 'ac_health_medium' },
+  LOW: { emoji: '🟡', importance: 'low', color: '#ffc107', channel: 'ac_health_low' }
+};
+
 // Shared state used by the automation and unit tests
 export const state = {
   config: { acs: [], windows: [], master: '', guest: '', zone: 'zone.home', outdoor_temp: '', schedule: [] },
@@ -74,10 +82,8 @@ export const state = {
   pendingFanTimers: {},
   pendingSwingTimers: {},
   lastCmds: {},
-  offlineSince: {},
-  offlineNotified: new Set(), // Memory tracker to prevent offline notification spam every 60 seconds
   presetNotified: new Set(),  // Tracks ACs already notified for an active rogue preset glitch
-  stuckAcTemp: {},            // Tracks frozen AC internal temp sensors: { [entity_id]: { val, since, lastNotifiedAt } }
+  healthAlerts: {},           // Unified data-health tracker (checks 1-7): { [key]: { val, since, lastNotifiedAt, tag, entityId } }
   windowOpenSince: {},
   awayDecision: null, // null (unanswered), 'off', or 'keep'
   lastAwayPromptAt: 0
@@ -373,7 +379,7 @@ function clearAwayPrompt(ws) {
   });
 }
 
-// Handle Yes/No button taps from the Companion App away prompt
+// Handle button taps from Companion App notifications (away prompt + health alert actions)
 export function handleNotificationAction(ws, action) {
   if (action === 'AC_AWAY_OFF') {
     log('[AWAY] User chose AC_AWAY_OFF -> turning off ACs');
@@ -388,6 +394,18 @@ export function handleNotificationAction(ws, action) {
     state.lastAwayPromptAt = 0;
     saveAwayState();
     clearAwayPrompt(ws);
+  } else if (action?.startsWith('AC_HEALTH_RELOAD:')) {
+    const entityId = action.slice('AC_HEALTH_RELOAD:'.length);
+    log(`[HEALTH] Reloading integration for ${entityId}`);
+    callService(ws, 'homeassistant', 'reload_config_entry', [entityId]);
+    dismissHealthAlertsFor(ws, entityId);
+  } else if (action?.startsWith('AC_HEALTH_RESTART:')) {
+    const entityId = action.slice('AC_HEALTH_RESTART:'.length);
+    log(`[HEALTH] Turning off ${entityId} for restart`);
+    delete state.roomState[entityId];
+    ensureSilent(ws, [entityId]);
+    callService(ws, 'climate', 'turn_off', [entityId]);
+    dismissHealthAlertsFor(ws, entityId);
   }
 }
 
@@ -406,7 +424,8 @@ function getOutdoorTemp() {
 export function updateOutdoorTrend() {
   const val = getOutdoorTemp();
   if (Number.isNaN(val)) {
-    return state.outdoorTrend?.dir || 'flat';
+    state.outdoorTrend = null;
+    return 'flat';
   }
   const prev = state.outdoorTrend;
   if (!prev) {
@@ -472,6 +491,9 @@ export function getEnergyInfo(acEntityId, now) {
     if (dKwh > 0 && dtHours >= 1 / 60) {
       avgW = Math.round((dKwh / dtHours) * 1000);
       state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW, hasDirectPower: false };
+    } else if (dKwh <= 0 && (now - prevE.ts) >= STUCK_SENSOR_MINUTES * MINUTE_MS) {
+      avgW = null;
+      prevE.avgW = null;
     }
   } else {
     state.energyState[acEntityId] = { kwh: rawKwh, ts: now, avgW: null, hasDirectPower: false };
@@ -479,13 +501,14 @@ export function getEnergyInfo(acEntityId, now) {
   return ` kwh=${rawKwh}${avgW !== null && avgW > 0 ? ` (~${avgW}W)` : ''}`;
 }
 
-// Check if an external room temp sensor is missing, non-numeric, or older than 2 hours
+// Check if an external temp sensor (or weather.* entity) is missing, non-numeric, or older than 2 hours
 export function getSensorError(sensorId) {
   const sensor = state.states[sensorId];
+  const rawVal = sensorId.startsWith('weather.') ? sensor?.attributes?.temperature : sensor?.state;
   const lastTimestamp = sensor?.last_reported || sensor?.last_updated;
   const ageInHours = lastTimestamp ? (Date.now() - Date.parse(lastTimestamp)) / HOUR_MS : Infinity;
 
-  if (sensor && !Number.isNaN(Number.parseFloat(sensor.state)) && ageInHours <= MAX_SENSOR_AGE_HOURS) {
+  if (sensor && !Number.isNaN(Number.parseFloat(rawVal)) && ageInHours <= MAX_SENSOR_AGE_HOURS) {
     return null;
   }
 
@@ -495,7 +518,13 @@ export function getSensorError(sensorId) {
     : 'unknown';
   const hoursAgo = Number.isFinite(ageInHours) ? ageInHours.toFixed(1) : '?';
 
-  return `${name} (state: ${sensor?.state || 'missing'}, last update: ${lastUpdated}, ${hoursAgo}h ago)`;
+  return `${name} (state: ${rawVal ?? 'missing'}, last update: ${lastUpdated}, ${hoursAgo}h ago)`;
+}
+
+// Return true once a monitored AC sensor (t2 or hz) has been flagged frozen for >= STUCK_SENSOR_MINUTES
+function isSensorFrozen(type, entityId, now) {
+  const entry = state.healthAlerts[`${type}:${entityId}`];
+  return Boolean(entry && (now - entry.since) >= STUCK_SENSOR_MINUTES * MINUTE_MS);
 }
 
 // Calculate the AC setpoint from the room sensor (fast-warmup, coast, cruise, coil-hold, or defrost hold)
@@ -533,13 +562,14 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   }
 
   const base = getBaseSensorId(acConfig.entity_id);
-  const rawT2 = Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
-
   const now = Date.now();
+  const t2Frozen = isSensorFrozen('t2', acConfig.entity_id, now);
+  const hzFrozen = isSensorFrozen('hz', acConfig.entity_id, now);
+  const rawT2 = t2Frozen ? NaN : Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
   const inCoastWakeup = Boolean(sameTarget && prev.coastWokeAt && (now - prev.coastWokeAt) < COAST_WAKEUP_HOLD_MINUTES * MINUTE_MS);
 
   // Hold setpoint during defrost (explicit hvac_action, T2 < 15°C, or >=4°C intake / >=8°C T2 drop while compressor is running)
-  const hz = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
+  const hz = hzFrozen ? NaN : Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
   const compressorOff = !Number.isNaN(hz) && hz === 0;
   const isIdle = compressorOff || attributes?.hvac_action === 'idle';
   const isCoilDrop = !compressorOff && prev?.modeTag !== 'coast' && !inCoastWakeup && (Number.isNaN(rawT2) || rawT2 < T2_DEFROST_MAX_TEMP) && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
@@ -692,7 +722,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     lastTick: now,
     lastChange,
     modeTag,
-    t2: Number.isNaN(rawT2) ? prev?.t2 : rawT2,
+    t2: Number.isNaN(rawT2) ? (t2Frozen ? undefined : prev?.t2) : rawT2,
     fanChangedAt: sameTarget ? prev?.fanChangedAt : 0,
     lastZeroHzAt: isIdle ? now : (sameTarget ? (prev?.lastZeroHzAt ?? 0) : 0),
     coastWokeAt: wakingFromCoast ? now : (sameTarget && modeTag !== 'coast' ? (prev?.coastWokeAt ?? 0) : 0),
@@ -719,10 +749,10 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   }
 
   const base = getBaseSensorId(acConfig.entity_id);
-  const hz = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
-  const rawT2 = rs?.t2 ?? Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
-  const rawInternal = rs?.rawInternal ?? Number.parseFloat(state.states[acConfig.entity_id]?.attributes?.current_temperature);
   const now = Date.now();
+  const hz = isSensorFrozen('hz', acConfig.entity_id, now) ? NaN : Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
+  const rawT2 = isSensorFrozen('t2', acConfig.entity_id, now) ? NaN : (rs?.t2 ?? Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state));
+  const rawInternal = rs?.rawInternal ?? Number.parseFloat(state.states[acConfig.entity_id]?.attributes?.current_temperature);
   const hvacAction = state.states[acConfig.entity_id]?.attributes?.hvac_action;
   const compressorOff = hvacAction === 'idle' || (!Number.isNaN(hz) && hz === 0);
   if (rs && compressorOff) {
@@ -826,14 +856,163 @@ function getActiveAcs() {
     });
 }
 
-function clearStuckAcTempState(ws, entityId) {
-  if (state.stuckAcTemp[entityId]?.lastNotifiedAt > 0) {
-    callService(ws, 'notify', 'notify', null, {
-      message: 'clear_notification',
-      data: { tag: `ac_stuck_temp_${entityId}` }
-    });
+// ============================================================================
+// Unified Data Health Monitor (Checks 1-7: repeats every 20m, auto-clears)
+// ============================================================================
+function clearHealthAlert(key, actions, ws = null) {
+  const entry = state.healthAlerts[key];
+  if (!entry) {
+    return;
   }
-  delete state.stuckAcTemp[entityId];
+  if (entry.lastNotifiedAt > 0) {
+    if (actions) {
+      actions.clearHealthAlerts.push(entry.tag);
+    } else if (ws) {
+      callService(ws, 'notify', 'notify', null, { message: 'clear_notification', data: { tag: entry.tag } });
+    }
+  }
+  delete state.healthAlerts[key];
+}
+
+function dismissHealthAlertsFor(ws, entityId) {
+  const now = Date.now();
+  for (const [key, entry] of Object.entries(state.healthAlerts)) {
+    if (key.endsWith(`:${entityId}`) || entry.entityId === entityId) {
+      entry.lastNotifiedAt = now;
+      callService(ws, 'notify', 'notify', null, { message: 'clear_notification', data: { tag: entry.tag } });
+    }
+  }
+}
+
+function trackHealth(key, fault, val, cfg, now, actions) {
+  if (!fault) {
+    clearHealthAlert(key, actions);
+    return;
+  }
+  const tag = `ac_health_${key.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+  const prev = state.healthAlerts[key];
+  if (!prev || (cfg.resetOnChange && prev.val !== val)) {
+    if (prev) {
+      clearHealthAlert(key, actions);
+    }
+    state.healthAlerts[key] = { val, since: now, lastNotifiedAt: 0, tag, entityId: cfg.entityId };
+  } else {
+    prev.val = val;
+  }
+  const entry = state.healthAlerts[key];
+  const due = entry.lastNotifiedAt === 0 || (now - entry.lastNotifiedAt) >= HEALTH_ALERT_REPEAT_MINUTES * MINUTE_MS;
+  if ((now - entry.since) >= cfg.debounce * MINUTE_MS && due) {
+    const mins = Math.round((now - entry.since) / MINUTE_MS);
+    entry.lastNotifiedAt = now;
+    const msg = cfg.msg(mins);
+    log(`[WARN] [${cfg.sev}] ${cfg.title}: ${msg}`);
+    actions.healthAlerts.push({ tag, severity: cfg.sev, icon: cfg.icon, title: cfg.title, message: msg, actions: cfg.actions });
+  }
+}
+
+function evaluateDataHealth(timeStr, now, actions) {
+  const reloadBtn = id => ({ action: `AC_HEALTH_RELOAD:${id}`, title: 'Reload integration' });
+  const restartBtn = id => ({ action: `AC_HEALTH_RESTART:${id}`, title: 'Restart AC' });
+  const isUnavail = v => v === 'unavailable' || v === 'unknown';
+
+  for (const ac of state.config.acs) {
+    const id = ac.entity_id;
+    const target = getTargetBlock(id, timeStr);
+    const runtimeKeys = [`ac_temp:${id}`, `t2:${id}`, `hz:${id}`, `kwh:${id}`];
+    if (!target) {
+      for (const k of [`ac_offline:${id}`, `room_sensor:${id}`, ...runtimeKeys]) {
+        clearHealthAlert(k, actions);
+      }
+      continue;
+    }
+
+    const s = state.states[id];
+    const name = s?.attributes?.friendly_name || id;
+    const acOffline = !s || isUnavail(s.state);
+
+    // 1. AC offline (HIGH, 5m)
+    trackHealth(`ac_offline:${id}`, acOffline, s?.state || 'missing', {
+      debounce: OFFLINE_DEBOUNCE_MINUTES, sev: 'HIGH', icon: 'mdi:air-conditioner', entityId: id,
+      title: `${name} offline`, actions: [reloadBtn(id)],
+      msg: m => `${s?.state || 'missing'} for ${m}m — cannot control AC. Tap Reload integration or check Wi-Fi; if still offline, power-cycle at breaker.`
+    }, now, actions);
+
+    // 2. External room temp sensor offline/stale >2h (MEDIUM, immediate)
+    const roomErr = (ac.temp_sensor && target.mode !== 'off') ? getSensorError(ac.temp_sensor) : null;
+    const roomName = state.states[ac.temp_sensor]?.attributes?.friendly_name || ac.temp_sensor || 'Room sensor';
+    trackHealth(`room_sensor:${id}`, Boolean(roomErr), 'err', {
+      debounce: 0, sev: 'MEDIUM', icon: 'mdi:thermometer-off', entityId: ac.temp_sensor,
+      title: `${roomName} offline`, actions: ac.temp_sensor ? [reloadBtn(ac.temp_sensor)] : [],
+      msg: () => `${roomErr} — using AC internal sensor. Check battery/press button (Reload integration only if multiple Zigbee sensors dropped).`
+    }, now, actions);
+
+    if (acOffline || target.mode !== 'heat' || s.state !== 'heat') {
+      for (const k of runtimeKeys) {
+        clearHealthAlert(k, actions);
+      }
+      continue;
+    }
+
+    const base = getBaseSensorId(id);
+    const overheat = getCoilOverheatTemp(Number.parseFloat(target.temp));
+    const acTemp = Number.parseFloat(s.attributes?.current_temperature);
+    const room = Number.parseFloat(state.states[ac.temp_sensor]?.state);
+    const t2S = state.states[`${base}_indoor_coil_temperature`]?.state;
+    const hzS = state.states[`${base}_compressor_frequency`]?.state;
+    const kwhS = state.states[`${base}_total_energy_consumption`]?.state;
+    const t2 = Number.parseFloat(t2S);
+    const hz = Number.parseFloat(hzS);
+    const kwh = Number.parseFloat(kwhS);
+
+    // 3. AC internal temp (acTemp) glitchy or frozen (HIGH, 20m)
+    const acGlitch = acTemp < 5 || acTemp > 40;
+    const acFrozen = (hz >= 25 && t2 >= 35 && acTemp <= room + 2.5) || (hz === 0 && acTemp >= t2 + 1.5);
+    trackHealth(`ac_temp:${id}`, acGlitch || acFrozen, acTemp, {
+      debounce: STUCK_SENSOR_MINUTES, resetOnChange: !acGlitch, sev: 'HIGH', icon: 'mdi:thermometer-alert', entityId: id,
+      title: `${name} acTemp stuck`, actions: [restartBtn(id), reloadBtn(id)],
+      msg: m => `acTemp frozen at ${acTemp}°C for ${m}m (room=${room}°C, t2=${t2}°C, hz=${hz}). Tap Restart AC or Reload integration; if still stuck, power-cycle at breaker.`
+    }, now, actions);
+
+    // 4. Indoor coil temp (T2) unavailable or frozen (HIGH, 20m; ignored by control once frozen)
+    const t2Unavail = isUnavail(t2S);
+    const trulyIdle = (hz === 0 || s.attributes?.hvac_action === 'idle') && !(acTemp > room + 3);
+    trackHealth(`t2:${id}`, t2Unavail || t2 < 15 || (t2 >= overheat && trulyIdle), t2Unavail ? 'unavail' : t2, {
+      debounce: STUCK_SENSOR_MINUTES, resetOnChange: !t2Unavail, sev: 'HIGH', icon: 'mdi:radiator-disabled', entityId: id,
+      title: `${name} coil temp (T2) stuck`, actions: [reloadBtn(id), restartBtn(id)],
+      msg: m => `T2 ${t2Unavail ? t2S : `frozen at ${t2}°C`} for ${m}m (acTemp=${acTemp}°C, hz=${hz}) — falling back to ceiling-gap guard. Tap Reload integration or Restart AC; if still stuck, power-cycle at breaker.`
+    }, now, actions);
+
+    // 5. Compressor Hz unavailable or frozen (MEDIUM, 20m; ignored by control once frozen)
+    const hzUnavail = isUnavail(hzS);
+    const hzZeroHot = hz === 0 && t2 >= 35 && (s.attributes?.hvac_action === 'heating' || acTemp > room + 3);
+    const hzHighCold = hz >= 25 && t2 >= 15 && t2 < 28 && t2 <= acTemp + 1.5;
+    trackHealth(`hz:${id}`, hzUnavail || hzZeroHot || hzHighCold, hzUnavail ? 'unavail' : hz, {
+      debounce: STUCK_SENSOR_MINUTES, resetOnChange: !hzUnavail, sev: 'MEDIUM', icon: 'mdi:sine-wave', entityId: id,
+      title: `${name} compressor Hz stuck`, actions: [reloadBtn(id), restartBtn(id)],
+      msg: m => `Hz ${hzUnavail ? hzS : `frozen at ${hz} Hz`} for ${m}m (t2=${t2}°C, acTemp=${acTemp}°C) — ignoring Hz. Tap Reload integration or Restart AC; if still stuck, power-cycle at breaker.`
+    }, now, actions);
+
+    // 6. Energy counter (kWh) unavailable or frozen while heating (LOW, 20m)
+    const kwhUnavail = isUnavail(kwhS);
+    trackHealth(`kwh:${id}`, kwhUnavail || (!Number.isNaN(kwh) && (hz >= 20 || t2 >= 35)), kwhUnavail ? 'unavail' : kwh, {
+      debounce: STUCK_SENSOR_MINUTES, resetOnChange: !kwhUnavail, sev: 'LOW', icon: 'mdi:flash-alert', entityId: id,
+      title: `${name} energy counter frozen`, actions: [reloadBtn(id)],
+      msg: m => `Energy ${kwhUnavail ? kwhS : `stuck at ${kwh} kWh`} for ${m}m while heating (hz=${hz}, t2=${t2}°C) — heating unaffected. Tap Reload integration (no AC reboot needed).`
+    }, now, actions);
+  }
+
+  // 7. Outdoor temp sensor offline/stale >2h (LOW, immediate)
+  const outId = state.config.outdoor_temp;
+  const outErr = outId ? getSensorError(outId) : null;
+  if (outErr) {
+    state.outdoorTrend = null;
+  }
+  const outName = state.states[outId]?.attributes?.friendly_name || outId || 'Outdoor sensor';
+  trackHealth('outdoor_temp', Boolean(outErr), 'err', {
+    debounce: 0, sev: 'LOW', icon: 'mdi:weather-cloudy-alert', entityId: outId,
+    title: `${outName} offline`, actions: outId ? [reloadBtn(outId)] : [],
+    msg: () => `${outErr} — heating unaffected (trend paused). Check battery/press button or tap Reload integration.`
+  }, now, actions);
 }
 
 // Shut down active ACs and notify with the given reason
@@ -841,8 +1020,8 @@ function shutdownActiveAcs(ws, reason, timeStr, isHeartbeat) {
   state.lastScheduleKeys = {};
   state.roomState = {};
   state.presetNotified.clear();
-  for (const id of Object.keys(state.stuckAcTemp)) {
-    clearStuckAcTempState(ws, id);
+  for (const key of Object.keys(state.healthAlerts)) {
+    clearHealthAlert(key, null, ws);
   }
   const activeAcs = getActiveAcs();
 
@@ -938,34 +1117,21 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
 
   const s = state.states[ac.entity_id];
 
-  // Skip offline ACs and warn only after 5 continuous minutes offline
+  // Skip offline ACs (health alerts are handled centrally in evaluateDataHealth)
   if (!s || ['unavailable', 'unknown'].includes(s.state)) {
-    if (!state.offlineSince[ac.entity_id]) {
-      state.offlineSince[ac.entity_id] = now;
-    }
-    const offlineMs = now - state.offlineSince[ac.entity_id];
     if (isHeartbeat) {
-      log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'}, ${Math.round(offlineMs / MINUTE_MS)}m)`);
-    }
-    if (offlineMs >= OFFLINE_DEBOUNCE_MINUTES * MINUTE_MS && !state.offlineNotified.has(ac.entity_id)) {
-      actions.offlineAcs.push(ac.entity_id);
-      state.offlineNotified.add(ac.entity_id);
+      const since = state.healthAlerts[`ac_offline:${ac.entity_id}`]?.since;
+      const offlineMins = since ? Math.round((now - since) / MINUTE_MS) : 0;
+      log(`[SKIP] ${ac.entity_id}: offline (state=${s?.state || 'missing'}, ${offlineMins}m)`);
     }
     return;
   }
-
-  delete state.offlineSince[ac.entity_id];
-  state.offlineNotified.delete(ac.entity_id);
 
   // Handle scheduled off block for this AC
   if (target.mode === 'off') {
     delete state.lastScheduleKeys[ac.entity_id];
     delete state.roomState[ac.entity_id];
     state.presetNotified.delete(ac.entity_id);
-    if (state.stuckAcTemp[ac.entity_id]?.lastNotifiedAt > 0) {
-      actions.clearStuckAcTemp.push(ac.entity_id);
-    }
-    delete state.stuckAcTemp[ac.entity_id];
     if (s.state !== 'off') {
       log(`[DECISION] ${ac.entity_id}: scheduled off (${target.time}), currently ${s.state} -> turn_off`);
       actions.turnOff.push(ac.entity_id);
@@ -975,17 +1141,7 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
     return;
   }
 
-  // Check paired external room sensor health (unavailable or stale)
   const sensorError = ac.temp_sensor ? getSensorError(ac.temp_sensor) : null;
-  if (sensorError) {
-    log(`[WARN] ${ac.entity_id}: sensor error -> ${sensorError}`);
-    if (!state.offlineNotified.has(ac.temp_sensor)) {
-      actions.offlineSensors.push(sensorError);
-      state.offlineNotified.add(ac.temp_sensor);
-    }
-  } else if (ac.temp_sensor) {
-    state.offlineNotified.delete(ac.temp_sensor);
-  }
 
   const targetTemp = Number.parseFloat(target.temp);
   const maxFan = target.max_fan || 'high';
@@ -1011,42 +1167,6 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
       ? ` duration=${((now - prevDefrostStartedAt) / MINUTE_MS).toFixed(1)}m`
       : '';
     log(`[STATE] ${ac.entity_id}: mode ${prevMode} -> ${rs.modeTag}${durationInfo} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
-  }
-
-  // Detect frozen or out-of-range AC internal temp sensor (heating with hot coil & low acTemp, idle with acTemp hotter than coil, or glitchy <5°C/>40°C)
-  const liveAcTemp = Number.parseFloat(s.attributes?.current_temperature);
-  const stuckGlitch = target.mode === 'heat' && s.state === 'heat' && !Number.isNaN(liveAcTemp) && (liveAcTemp < 5 || liveAcTemp > 40);
-  const stuckLow = target.mode === 'heat' && s.state === 'heat' && rs && !Number.isNaN(hzVal) && !Number.isNaN(t2Val)
-    && hzVal >= 25 && t2Val >= 35 && rs.rawInternal <= rs.rawRoom + 2.5;
-  const stuckHigh = target.mode === 'heat' && s.state === 'heat' && rs && !Number.isNaN(hzVal) && !Number.isNaN(t2Val)
-    && hzVal === 0 && rs.rawInternal >= t2Val + 1.5;
-  if (stuckGlitch || stuckLow || stuckHigh) {
-    const stuckVal = stuckGlitch ? liveAcTemp : rs.rawInternal;
-    const roomVal = rs?.rawRoom ?? Number.parseFloat(state.states[ac.temp_sensor]?.state);
-    const prevStuck = state.stuckAcTemp[ac.entity_id];
-    if (!prevStuck || prevStuck.val !== stuckVal) {
-      state.stuckAcTemp[ac.entity_id] = { val: stuckVal, since: now, lastNotifiedAt: prevStuck?.lastNotifiedAt ?? 0 };
-    } else {
-      const stuckMin = (now - prevStuck.since) / MINUTE_MS;
-      const dueForAlert = prevStuck.lastNotifiedAt === 0 || (now - prevStuck.lastNotifiedAt) >= STUCK_AC_TEMP_MINUTES * MINUTE_MS;
-      if (stuckMin >= STUCK_AC_TEMP_MINUTES && dueForAlert) {
-        prevStuck.lastNotifiedAt = now;
-        log(`[WARN] ${ac.entity_id}: acTemp stuck at ${stuckVal}°C for ${Math.round(stuckMin)}m (room=${roomVal}°C, t2=${t2Val}°C, hz=${hzVal})`);
-        actions.stuckAcTemp.push({
-          entity_id: ac.entity_id,
-          acTemp: stuckVal,
-          room: roomVal,
-          t2: t2Val,
-          hz: hzVal,
-          mins: Math.round(stuckMin)
-        });
-      }
-    }
-  } else if (state.stuckAcTemp[ac.entity_id]) {
-    if (state.stuckAcTemp[ac.entity_id].lastNotifiedAt > 0) {
-      actions.clearStuckAcTemp.push(ac.entity_id);
-    }
-    delete state.stuckAcTemp[ac.entity_id];
   }
 
   // Auto-clear any non-none preset (e.g. sleep/away/eco/boost) and Midea frost_protect switch
@@ -1256,40 +1376,26 @@ function dispatchActions(ws, actions, timeStr) {
     }
   }
 
-  if (actions.offlineAcs.length > 0) {
-    const deadNames = actions.offlineAcs.map(ac => state.states[ac]?.attributes?.friendly_name || ac).join(', ');
+  for (const alert of actions.healthAlerts) {
+    const meta = HEALTH_SEVERITY[alert.severity] || HEALTH_SEVERITY.MEDIUM;
     callService(ws, 'notify', 'notify', null, {
-      title: `⚠️ AC Offline Warning (${timeStr})`,
-      message: `Could not enforce the schedule because these AC units are unavailable/offline: ${deadNames}`
-    });
-  }
-
-  if (actions.offlineSensors.length > 0) {
-    callService(ws, 'notify', 'notify', null, {
-      title: `⚠️ Room Temp Sensor Offline (${timeStr})`,
-      message: `Falling back to AC internal sensor:\n${actions.offlineSensors.join('\n')}`
-    });
-  }
-
-  for (const { entity_id, acTemp, room, t2, hz, mins } of actions.stuckAcTemp) {
-    const name = state.states[entity_id]?.attributes?.friendly_name || entity_id;
-    callService(ws, 'notify', 'notify', null, {
-      title: `⚠️ ${name} temp sensor stuck (${timeStr})`,
-      message: `acTemp frozen at ${acTemp}°C for ${mins}m (room=${room}°C, t2=${t2}°C, hz=${hz}). Turn the AC off and let the add-on restart it.`,
+      title: `${meta.emoji} [${alert.severity}] ${alert.title} (${timeStr})`,
+      message: alert.message,
       data: {
-        tag: `ac_stuck_temp_${entity_id}`,
-        channel: 'ac_stuck_temp',
-        importance: 'high',
-        color: '#ff3b30',
-        notification_icon: 'mdi:thermometer-alert'
+        tag: alert.tag,
+        channel: meta.channel,
+        importance: meta.importance,
+        color: meta.color,
+        notification_icon: alert.icon,
+        ...(alert.actions?.length ? { actions: alert.actions } : {})
       }
     });
   }
 
-  for (const entity_id of actions.clearStuckAcTemp) {
+  for (const tag of actions.clearHealthAlerts) {
     callService(ws, 'notify', 'notify', null, {
       message: 'clear_notification',
-      data: { tag: `ac_stuck_temp_${entity_id}` }
+      data: { tag }
     });
   }
 }
@@ -1316,7 +1422,8 @@ export function evaluateLogic(ws) {
     return;
   }
 
-  const actions = { turnOff: [], clearPreset: [], temp: [], fan: [], swing: [], led: [], notify: [], offlineAcs: [], offlineSensors: [], stuckAcTemp: [], clearStuckAcTemp: [] };
+  const actions = { turnOff: [], clearPreset: [], temp: [], fan: [], swing: [], led: [], notify: [], healthAlerts: [], clearHealthAlerts: [] };
+  evaluateDataHealth(timeStr, now, actions);
   for (const ac of state.config.acs) {
     evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions);
   }
@@ -1377,6 +1484,7 @@ function connectWebSocket() {
 
       getStatesId = msgId++;
       ws.send(JSON.stringify({ id: getStatesId, type: 'get_states' }));
+
 
       ws.send(JSON.stringify({ id: msgId++, type: 'subscribe_events', event_type: 'state_changed' }));
       ws.send(JSON.stringify({ id: msgId++, type: 'subscribe_events', event_type: 'mobile_app_notification_action' }));
@@ -1458,7 +1566,7 @@ app.post('/api/config', (req, res) => {
   state.windowOpenSince = {};
   state.outdoorTrend = null;
   state.presetNotified.clear();
-  state.stuckAcTemp = {};
+  state.healthAlerts = {};
   lastHeartbeatAt = 0;
   rebuildRelevantEntities();
   fs.writeFileSync(DATA_FILE, JSON.stringify(state.config, null, 2));

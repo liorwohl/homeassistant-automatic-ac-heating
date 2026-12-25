@@ -27,10 +27,8 @@ function resetState() {
   state.energyState = {};
   state.outdoorTrend = null;
   state.lastScheduleKeys = {};
-  state.offlineSince = {};
-  state.offlineNotified = new Set();
   state.presetNotified = new Set();
-  state.stuckAcTemp = {};
+  state.healthAlerts = {};
   state.windowOpenSince = {};
   state.awayDecision = null;
   state.lastAwayPromptAt = 0;
@@ -1003,6 +1001,17 @@ describe('getEnergyInfo', () => {
     assert.equal(getEnergyInfo(AC_ID, t0 + 20 * 60000), ' kwh=123.65');
     assert.equal(state.energyState[AC_ID].avgW, null);
   });
+
+  it('clears stale (~W) estimate when kWh stays frozen for >= 20 minutes while heating', () => {
+    const t0 = Date.now();
+    getEnergyInfo(AC_ID, t0);
+    state.states['sensor.152832117696006_total_energy_consumption'].state = '123.65';
+    assert.equal(getEnergyInfo(AC_ID, t0 + 15 * 60000), ' kwh=123.65 (~800W)');
+
+    // 20 minutes later with unchanged kWh while still heating -> drops stale (~800W)
+    assert.equal(getEnergyInfo(AC_ID, t0 + 35 * 60000), ' kwh=123.65');
+    assert.equal(state.energyState[AC_ID].avgW, null);
+  });
 });
 
 describe('getTargetBlock', () => {
@@ -1227,43 +1236,79 @@ describe('evaluateLogic', () => {
     assert.deepEqual(turnOff.target.entity_id, [AC_ID]);
   });
 
-  it('falls back to clamped targetTemp and warns once when external sensor is stale', () => {
+  it('falls back to clamped targetTemp, alerts with MEDIUM severity every 20m when external sensor is stale, and clears on recovery', () => {
     state.states[SENSOR_ID].last_reported = new Date(Date.now() - 4 * 3600000).toISOString();
     state.states[AC_ID].attributes.temperature = 19;
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+    const tag = `ac_health_room_sensor_${AC_ID.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+    const getAlerts = () => sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === tag && m.service_data?.message !== 'clear_notification');
 
     evaluateLogic(fakeWs);
     const setTemp1 = sent.find(m => m.domain === 'climate' && m.service === 'set_temperature');
-    const warns1 = sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('Sensor Offline'));
     assert.equal(setTemp1.service_data.temperature, 17);
-    assert.equal(warns1.length, 1);
+    assert.equal(getAlerts().length, 1);
+    assert.match(getAlerts()[0].service_data.title, /\[MEDIUM\] Livingroom Temp offline/);
+    assert.equal(getAlerts()[0].service_data.data.channel, 'ac_health_medium');
 
+    // Immediate re-eval does not spam
+    state.lastCmds = {};
     evaluateLogic(fakeWs);
-    const warns2 = sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('Sensor Offline'));
-    assert.equal(warns2.length, 1);
+    assert.equal(getAlerts().length, 1);
+
+    // 20 minutes later -> repeats alert
+    state.healthAlerts[`room_sensor:${AC_ID}`].lastNotifiedAt = Date.now() - 20 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getAlerts().length, 2);
+
+    // Recovers -> clears notification
+    state.states[SENSOR_ID].last_reported = new Date().toISOString();
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(state.healthAlerts[`room_sensor:${AC_ID}`], undefined);
+    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification' && m.service_data?.data?.tag === tag).length, 1);
   });
 
-  it('debounces AC offline warnings for 5 minutes before notifying', () => {
+  it('debounces AC offline warnings for 5 minutes, repeats every 20m with HIGH severity, and clears on recovery', () => {
     state.config.acs.push({ entity_id: AC2_ID, temp_sensor: '' });
     state.states[AC2_ID] = { state: 'unavailable', attributes: { friendly_name: 'Bedroom AC' } };
     state.states[AC_ID].attributes.temperature = 19;
 
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+    const key = `ac_offline:${AC2_ID}`;
+    const tag = `ac_health_${key.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+    const getAlerts = () => sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === tag && m.service_data?.message !== 'clear_notification');
 
     // First detection: no offline alert yet
     evaluateLogic(fakeWs);
-    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('AC Offline')).length, 0);
+    assert.equal(getAlerts().length, 0);
 
-    // 6 minutes later: alert fires once
-    state.offlineSince[AC2_ID] = Date.now() - 6 * 60000;
+    // 6 minutes later: HIGH alert fires once
+    state.healthAlerts[key].since = Date.now() - 6 * 60000;
+    state.lastCmds = {};
     evaluateLogic(fakeWs);
-    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('AC Offline')).length, 1);
+    assert.equal(getAlerts().length, 1);
+    assert.match(getAlerts()[0].service_data.title, /\[HIGH\] Bedroom AC offline/);
+    assert.equal(getAlerts()[0].service_data.data.channel, 'ac_health_high');
 
-    // Next evaluation: still only 1 alert
+    // Next evaluation: still only 1 alert; 20 minutes later -> repeats
+    state.lastCmds = {};
     evaluateLogic(fakeWs);
-    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.title?.includes('AC Offline')).length, 1);
+    assert.equal(getAlerts().length, 1);
+    state.healthAlerts[key].lastNotifiedAt = Date.now() - 20 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getAlerts().length, 2);
+
+    // Comes back online -> clears notification
+    state.states[AC2_ID].state = 'heat';
+    state.states[AC2_ID].attributes.temperature = 17;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(state.healthAlerts[key], undefined);
+    assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification' && m.service_data?.data?.tag === tag).length, 1);
   });
 
   it('sends set_fan_mode immediately when only fan changed and cancels pending fan timer', () => {
@@ -1439,31 +1484,34 @@ describe('evaluateLogic', () => {
 
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
-    const getStuckAlerts = () => sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === `ac_stuck_temp_${AC_ID}` && m.service_data?.message !== 'clear_notification');
+    const key = `ac_temp:${AC_ID}`;
+    const tag = `ac_health_${key.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+    const getStuckAlerts = () => sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === tag && m.service_data?.message !== 'clear_notification');
 
     // First detection: starts timer, no alert yet
     evaluateLogic(fakeWs);
     assert.equal(getStuckAlerts().length, 0);
-    assert.equal(state.stuckAcTemp[AC_ID].val, 20);
+    assert.equal(state.healthAlerts[key].val, 20);
 
-    // 20 minutes later still frozen at 20°C with hot coil (42°C) -> sends first alert
-    state.stuckAcTemp[AC_ID].since = Date.now() - 20 * 60000;
+    // 20 minutes later still frozen at 20°C with hot coil (42°C) -> sends first HIGH alert
+    state.healthAlerts[key].since = Date.now() - 20 * 60000;
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(getStuckAlerts().length, 1);
-    assert.equal(getStuckAlerts()[0].service_data.data.channel, 'ac_stuck_temp');
+    assert.equal(getStuckAlerts()[0].service_data.data.channel, 'ac_health_high');
+    assert.match(getStuckAlerts()[0].service_data.title, /\[HIGH\] Livingroom AC acTemp stuck/);
     assert.match(getStuckAlerts()[0].service_data.message, /acTemp frozen at 20°C/);
 
     // 10 minutes after first alert -> does NOT re-alert yet
-    state.stuckAcTemp[AC_ID].since = Date.now() - 30 * 60000;
-    state.stuckAcTemp[AC_ID].lastNotifiedAt = Date.now() - 10 * 60000;
+    state.healthAlerts[key].since = Date.now() - 30 * 60000;
+    state.healthAlerts[key].lastNotifiedAt = Date.now() - 10 * 60000;
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(getStuckAlerts().length, 1);
 
     // 20 minutes after first alert -> repeats notification
-    state.stuckAcTemp[AC_ID].since = Date.now() - 40 * 60000;
-    state.stuckAcTemp[AC_ID].lastNotifiedAt = Date.now() - 20 * 60000;
+    state.healthAlerts[key].since = Date.now() - 40 * 60000;
+    state.healthAlerts[key].lastNotifiedAt = Date.now() - 20 * 60000;
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(getStuckAlerts().length, 2);
@@ -1472,8 +1520,8 @@ describe('evaluateLogic', () => {
     state.states[AC_ID].attributes.current_temperature = 25;
     state.lastCmds = {};
     evaluateLogic(fakeWs);
-    assert.equal(state.stuckAcTemp[AC_ID], undefined);
-    const clearCalls = sent.filter(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification' && m.service_data?.data?.tag === `ac_stuck_temp_${AC_ID}`);
+    assert.equal(state.healthAlerts[key], undefined);
+    const clearCalls = sent.filter(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification' && m.service_data?.data?.tag === tag);
     assert.equal(clearCalls.length, 1);
 
     // Also detects stuck-high while idle (hz=0, acTemp=24.5 >= t2=21.5 + 1.5)
@@ -1481,8 +1529,8 @@ describe('evaluateLogic', () => {
     state.states[HZ_ID] = { state: '0' };
     state.states[T2_ID] = { state: '21.5' };
     evaluateLogic(fakeWs);
-    assert.equal(state.stuckAcTemp[AC_ID].val, 24.5);
-    state.stuckAcTemp[AC_ID].since = Date.now() - 21 * 60000;
+    assert.equal(state.healthAlerts[key].val, 24.5);
+    state.healthAlerts[key].since = Date.now() - 21 * 60000;
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(getStuckAlerts().length, 3);
@@ -1491,13 +1539,132 @@ describe('evaluateLogic', () => {
     state.states[AC_ID].attributes.current_temperature = 59;
     state.lastCmds = {};
     evaluateLogic(fakeWs);
-    assert.equal(state.stuckAcTemp[AC_ID].val, 59);
-    state.stuckAcTemp[AC_ID].since = Date.now() - 21 * 60000;
-    state.stuckAcTemp[AC_ID].lastNotifiedAt = 0;
+    assert.equal(state.healthAlerts[key].val, 59);
+    state.healthAlerts[key].since = Date.now() - 21 * 60000;
+    state.healthAlerts[key].lastNotifiedAt = 0;
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(getStuckAlerts().length, 4);
     assert.match(getStuckAlerts()[3].service_data.message, /acTemp frozen at 59°C/);
+  });
+
+  it('monitors frozen T2, Hz, kWh, and stale outdoor temp in unified health checks with severity, 20m repeat, control fallback, and auto-clear', () => {
+    state.config.acs = [{ entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -3, temp_multiplier: 5 }];
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 18, mode: 'heat', fan: 'auto' }];
+    state.config.outdoor_temp = OUTDOOR_ID;
+    state.outdoorTrend = { anchor: 8, dir: 'up' };
+    state.states[SENSOR_ID].state = '17.5';
+    state.states[AC_ID].attributes.current_temperature = 25;
+    state.states[AC_ID].attributes.temperature = 24;
+    state.states[T2_ID] = { state: '10' }; // stuck cold (< 15°C)
+    state.states[HZ_ID] = { state: '45' };
+    state.states[OUTDOOR_ID] = { state: 'unavailable', last_reported: new Date().toISOString(), attributes: { friendly_name: 'Outdoor Temp' } };
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+    const alertsFor = key => {
+      const tag = `ac_health_${key.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+      return sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === tag && m.service_data?.message !== 'clear_notification');
+    };
+    const clearsFor = key => {
+      const tag = `ac_health_${key.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+      return sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === tag && m.service_data?.message === 'clear_notification');
+    };
+
+    // Tick 1: outdoor_temp alerts immediately (LOW) and resets outdoorTrend to null; T2 & kWh start 20m timers
+    evaluateLogic(fakeWs);
+    assert.equal(state.outdoorTrend, null);
+    assert.equal(alertsFor('outdoor_temp').length, 1);
+    assert.match(alertsFor('outdoor_temp')[0].service_data.title, /\[LOW\] Outdoor Temp offline/);
+    assert.equal(alertsFor('outdoor_temp')[0].service_data.data.channel, 'ac_health_low');
+    assert.equal(alertsFor(`t2:${AC_ID}`).length, 0);
+    assert.equal(alertsFor(`kwh:${AC_ID}`).length, 0);
+    assert.equal(state.healthAlerts[`hz:${AC_ID}`], undefined); // T2<15 must NOT falsely trip Hz
+
+    // 20 minutes later: T2 stuck cold (HIGH) and kWh frozen while heating (LOW) both alert; getEffectiveTemp ignores frozen T2 (exits defrost-hold into cruise)
+    state.healthAlerts[`t2:${AC_ID}`].since = Date.now() - 20 * 60000;
+    state.healthAlerts[`kwh:${AC_ID}`].since = Date.now() - 20 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(alertsFor(`t2:${AC_ID}`).length, 1);
+    assert.match(alertsFor(`t2:${AC_ID}`)[0].service_data.title, /\[HIGH\] Livingroom AC coil temp \(T2\) stuck/);
+    assert.equal(alertsFor(`t2:${AC_ID}`)[0].service_data.data.channel, 'ac_health_high');
+    assert.equal(state.roomState[AC_ID].modeTag, 'cruise'); // frozen T2=10 ignored (not trapped in defrost-hold)
+    assert.equal(alertsFor(`kwh:${AC_ID}`).length, 1);
+    assert.match(alertsFor(`kwh:${AC_ID}`)[0].service_data.title, /\[LOW\] Livingroom AC energy counter frozen/);
+    assert.equal(alertsFor(`kwh:${AC_ID}`)[0].service_data.data.channel, 'ac_health_low');
+
+    // kWh starts moving again (123.45 -> 123.46) -> clears kWh notification immediately
+    state.states['sensor.152832117696006_total_energy_consumption'].state = '123.46';
+    state.states[T2_ID].state = '42'; // T2 recovers -> clears T2 alert
+    state.states[OUTDOOR_ID] = { state: '5.5', last_reported: new Date().toISOString(), attributes: { friendly_name: 'Outdoor Temp' } };
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(clearsFor(`kwh:${AC_ID}`).length, 1);
+    assert.equal(clearsFor(`t2:${AC_ID}`).length, 1);
+    assert.equal(clearsFor('outdoor_temp').length, 1);
+
+    // Check 5: Hz frozen at 0 while T2=42°C & heating -> MEDIUM alert after 20m, and getEffectiveTemp/Fan ignore frozen Hz=0
+    state.states[HZ_ID].state = '0';
+    state.states[AC_ID].attributes.hvac_action = 'heating';
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(alertsFor(`hz:${AC_ID}`).length, 0);
+    state.healthAlerts[`hz:${AC_ID}`].since = Date.now() - 20 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(alertsFor(`hz:${AC_ID}`).length, 1);
+    assert.match(alertsFor(`hz:${AC_ID}`)[0].service_data.title, /\[MEDIUM\] Livingroom AC compressor Hz stuck/);
+    assert.equal(alertsFor(`hz:${AC_ID}`)[0].service_data.data.channel, 'ac_health_medium');
+  });
+
+  it('attaches actionable buttons to health alerts and handles Reload integration and Restart AC taps', () => {
+    state.config.acs = [{ entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -3, temp_multiplier: 5 }];
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 18, mode: 'heat', fan: 'auto' }];
+    state.config.outdoor_temp = OUTDOOR_ID;
+    state.states[SENSOR_ID].state = '17.5';
+    state.states[AC_ID].attributes.current_temperature = 20;
+    state.states[AC_ID].attributes.temperature = 24;
+    state.states[T2_ID] = { state: '42' };
+    state.states[HZ_ID] = { state: '45' };
+    state.states[OUTDOOR_ID] = { state: 'unavailable', last_reported: new Date().toISOString(), attributes: { friendly_name: 'Outdoor Temp' } };
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+
+    evaluateLogic(fakeWs);
+    state.healthAlerts[`ac_temp:${AC_ID}`].since = Date.now() - 20 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+
+    const outdoorAlert = sent.find(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_health_outdoor_temp' && m.service_data?.message !== 'clear_notification');
+    assert.deepEqual(outdoorAlert.service_data.data.actions, [{ action: `AC_HEALTH_RELOAD:${OUTDOOR_ID}`, title: 'Reload integration' }]);
+
+    const acTempTag = `ac_health_ac_temp_${AC_ID.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+    const acTempAlert = sent.find(m => m.domain === 'notify' && m.service_data?.data?.tag === acTempTag && m.service_data?.message !== 'clear_notification');
+    assert.deepEqual(acTempAlert.service_data.data.actions, [
+      { action: `AC_HEALTH_RESTART:${AC_ID}`, title: 'Restart AC' },
+      { action: `AC_HEALTH_RELOAD:${AC_ID}`, title: 'Reload integration' }
+    ]);
+
+    // Tap Reload integration -> calls homeassistant.reload_config_entry targeting the entity and dismisses alert
+    sent.length = 0;
+    state.lastCmds = {};
+    handleNotificationAction(fakeWs, `AC_HEALTH_RELOAD:${OUTDOOR_ID}`);
+    const reloadCall = sent.find(m => m.domain === 'homeassistant' && m.service === 'reload_config_entry');
+    assert.ok(reloadCall);
+    assert.deepEqual(reloadCall.target.entity_id, [OUTDOOR_ID]);
+    assert.ok(sent.find(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification' && m.service_data?.data?.tag === 'ac_health_outdoor_temp'));
+
+    // Tap Restart AC -> turns AC off, resets roomState, and dismisses alert (normal state_changed brings it back on)
+    sent.length = 0;
+    state.lastCmds = {};
+    handleNotificationAction(fakeWs, `AC_HEALTH_RESTART:${AC_ID}`);
+    const turnOff = sent.find(m => m.domain === 'climate' && m.service === 'turn_off');
+    assert.ok(turnOff);
+    assert.deepEqual(turnOff.target.entity_id, [AC_ID]);
+    assert.equal(state.roomState[AC_ID], undefined);
+    assert.ok(sent.find(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification' && m.service_data?.data?.tag === acTempTag));
   });
 
   it('stays silently in coast on restart when AC is already idle at min_temp and low fan inside coast deadband', () => {
