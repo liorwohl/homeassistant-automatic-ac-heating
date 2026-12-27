@@ -1324,14 +1324,40 @@ describe('evaluateLogic', () => {
     assert.deepEqual(turnOff.target.entity_id, [AC_ID]);
   });
 
-  it('falls back to clamped targetTemp, alerts with MEDIUM severity every 20m when external sensor is stale, and clears on recovery', () => {
-    state.states[SENSOR_ID].last_reported = new Date(Date.now() - 4 * 3600000).toISOString();
+  it('holds setpoint/fan and debounces room sensor offline alerts for 5m, then falls back, repeats every 20m, and clears on recovery', () => {
     state.states[AC_ID].attributes.temperature = 19;
+    state.states[AC_ID].attributes.fan_mode = 'medium';
     const sent = [];
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
-    const tag = `ac_health_room_sensor_${AC_ID.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+    const key = `room_sensor:${AC_ID}`;
+    const tag = `ac_health_${key.replace(/[^a-zA-Z0-9_]/g, '_')}`;
     const getAlerts = () => sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === tag && m.service_data?.message !== 'clear_notification');
 
+    // Establish normal running state first (19°C, medium fan)
+    evaluateLogic(fakeWs);
+    sent.length = 0;
+    state.lastCmds = {};
+
+    // Brief ZHA unavailable blip (< 5m): holds 19°C and medium fan, sends zero commands and zero alerts
+    state.states[SENSOR_ID].state = 'unavailable';
+    evaluateLogic(fakeWs);
+    assert.equal(sent.filter(m => m.domain === 'climate').length, 0);
+    assert.equal(getAlerts().length, 0);
+    assert.ok(state.healthAlerts[key]);
+
+    // Recovers within 5m -> clears tracker silently (no notification or clear_notification)
+    state.states[SENSOR_ID].state = '16.3';
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(state.healthAlerts[key], undefined);
+    assert.equal(sent.length, 0);
+
+    // Sustained stale/offline >= 5m -> falls back to clamped targetTemp (17°C), fan=auto, and sends MEDIUM alert
+    state.states[SENSOR_ID].last_reported = new Date(Date.now() - 4 * 3600000).toISOString();
+    evaluateLogic(fakeWs);
+    assert.equal(getAlerts().length, 0);
+    state.healthAlerts[key].since = Date.now() - 5 * 60000;
+    state.lastCmds = {};
     evaluateLogic(fakeWs);
     const setTemp1 = sent.find(m => m.domain === 'climate' && m.service === 'set_temperature');
     assert.equal(setTemp1.service_data.temperature, 17);
@@ -1345,7 +1371,7 @@ describe('evaluateLogic', () => {
     assert.equal(getAlerts().length, 1);
 
     // 20 minutes later -> repeats alert
-    state.healthAlerts[`room_sensor:${AC_ID}`].lastNotifiedAt = Date.now() - 20 * 60000;
+    state.healthAlerts[key].lastNotifiedAt = Date.now() - 20 * 60000;
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(getAlerts().length, 2);
@@ -1354,7 +1380,7 @@ describe('evaluateLogic', () => {
     state.states[SENSOR_ID].last_reported = new Date().toISOString();
     state.lastCmds = {};
     evaluateLogic(fakeWs);
-    assert.equal(state.healthAlerts[`room_sensor:${AC_ID}`], undefined);
+    assert.equal(state.healthAlerts[key], undefined);
     assert.equal(sent.filter(m => m.domain === 'notify' && m.service_data?.message === 'clear_notification' && m.service_data?.data?.tag === tag).length, 1);
   });
 
@@ -1659,15 +1685,22 @@ describe('evaluateLogic', () => {
       return sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === tag && m.service_data?.message === 'clear_notification');
     };
 
-    // Tick 1: outdoor_temp alerts immediately (LOW) and resets outdoorTrend to null; T2 & kWh start 20m timers
+    // Tick 1: outdoor_temp debounces for 5m (keeps outdoorTrend during brief ZHA blips); T2 & kWh start 20m timers
+    evaluateLogic(fakeWs);
+    assert.deepEqual(state.outdoorTrend, { anchor: 8, dir: 'up' });
+    assert.equal(alertsFor('outdoor_temp').length, 0);
+    assert.equal(alertsFor(`t2:${AC_ID}`).length, 0);
+    assert.equal(alertsFor(`kwh:${AC_ID}`).length, 0);
+    assert.equal(state.healthAlerts[`hz:${AC_ID}`], undefined); // T2<15 must NOT falsely trip Hz
+
+    // 5 minutes later: outdoor_temp alerts (LOW) and resets outdoorTrend to null
+    state.healthAlerts.outdoor_temp.since = Date.now() - 5 * 60000;
+    state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(state.outdoorTrend, null);
     assert.equal(alertsFor('outdoor_temp').length, 1);
     assert.match(alertsFor('outdoor_temp')[0].service_data.title, /\[LOW\] Outdoor temp offline/);
     assert.equal(alertsFor('outdoor_temp')[0].service_data.data.channel, 'ac_health_low');
-    assert.equal(alertsFor(`t2:${AC_ID}`).length, 0);
-    assert.equal(alertsFor(`kwh:${AC_ID}`).length, 0);
-    assert.equal(state.healthAlerts[`hz:${AC_ID}`], undefined); // T2<15 must NOT falsely trip Hz
 
     // 20 minutes later: T2 stuck cold (HIGH) and kWh frozen while heating (LOW) both alert; getEffectiveTemp ignores frozen T2 (exits defrost-hold into cruise)
     state.healthAlerts[`t2:${AC_ID}`].since = Date.now() - 20 * 60000;
@@ -1721,6 +1754,7 @@ describe('evaluateLogic', () => {
     const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
 
     evaluateLogic(fakeWs);
+    state.healthAlerts.outdoor_temp.since = Date.now() - 5 * 60000;
     state.healthAlerts[`ac_temp:${AC_ID}`].since = Date.now() - 20 * 60000;
     state.lastCmds = {};
     evaluateLogic(fakeWs);

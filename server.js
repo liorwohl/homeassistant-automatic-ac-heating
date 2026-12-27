@@ -449,8 +449,7 @@ function getOutdoorTemp() {
 export function updateOutdoorTrend() {
   const val = getOutdoorTemp();
   if (Number.isNaN(val)) {
-    state.outdoorTrend = null;
-    return 'flat';
+    return state.outdoorTrend?.dir || 'flat';
   }
   const prev = state.outdoorTrend;
   if (!prev) {
@@ -1044,10 +1043,10 @@ function evaluateDataHealth(timeStr, now, actions) {
       msg: m => `Offline ${m}m (${s?.state || 'missing'}). Reload, check Wi-Fi, or flip breaker.`
     }, now, actions);
 
-    // 2. External room temp sensor offline/stale >2h (MEDIUM, immediate)
+    // 2. External room temp sensor offline/stale >2h (MEDIUM, 5m)
     const roomErr = (ac.temp_sensor && target.mode !== 'off') ? getSensorError(ac.temp_sensor) : null;
     trackHealth(`room_sensor:${id}`, Boolean(roomErr), 'err', {
-      debounce: 0, sev: 'MEDIUM', icon: 'mdi:thermometer-off', entityId: ac.temp_sensor,
+      debounce: OFFLINE_DEBOUNCE_MINUTES, sev: 'MEDIUM', icon: 'mdi:thermometer-off', entityId: ac.temp_sensor,
       title: `${name} sensor offline`, actions: ac.temp_sensor ? [reloadBtn(ac.temp_sensor)] : [],
       msg: () => `${roomErr} — using AC temp. Check battery.`
     }, now, actions);
@@ -1107,17 +1106,18 @@ function evaluateDataHealth(timeStr, now, actions) {
     }, now, actions);
   }
 
-  // 7. Outdoor temp sensor offline/stale >4h (LOW, immediate)
+  // 7. Outdoor temp sensor offline/stale >4h (LOW, 5m)
   const outId = state.config.outdoor_temp;
   const outErr = outId ? getSensorError(outId, MAX_OUTDOOR_AGE_HOURS) : null;
-  if (outErr) {
-    state.outdoorTrend = null;
-  }
   trackHealth('outdoor_temp', Boolean(outErr), 'err', {
-    debounce: 0, sev: 'LOW', icon: 'mdi:weather-cloudy-alert', entityId: outId,
+    debounce: OFFLINE_DEBOUNCE_MINUTES, sev: 'LOW', icon: 'mdi:weather-cloudy-alert', entityId: outId,
     title: 'Outdoor temp offline', actions: outId ? [reloadBtn(outId)] : [],
     msg: () => `${outErr} — heating OK. Check battery.`
   }, now, actions);
+  const outAlert = state.healthAlerts.outdoor_temp;
+  if (outErr && outAlert && (now - outAlert.since) >= OFFLINE_DEBOUNCE_MINUTES * MINUTE_MS) {
+    state.outdoorTrend = null;
+  }
 }
 
 // Shut down active ACs and notify with the given reason
@@ -1249,14 +1249,23 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   }
 
   const sensorError = ac.temp_sensor ? getSensorError(ac.temp_sensor) : null;
+  const roomAlert = state.healthAlerts[`room_sensor:${ac.entity_id}`];
+  const holdSensorBlip = Boolean(sensorError && roomAlert && (now - roomAlert.since) < OFFLINE_DEBOUNCE_MINUTES * MINUTE_MS);
 
   const targetTemp = Number.parseFloat(target.temp);
   const maxFan = target.max_fan || 'high';
   const prevRoomState = state.roomState[ac.entity_id];
   const prevMode = prevRoomState?.modeTag;
   const prevDefrostStartedAt = prevRoomState?.defrostStartedAt;
-  const effectiveTemp = getEffectiveTemp(ac, targetTemp, target.mode, target.time, !sensorError);
-  const effectiveFan = getEffectiveFan(ac, target.fan, targetTemp, target.mode, !sensorError, maxFan);
+  const samePrevTarget = Boolean(prevRoomState && prevRoomState.targetTemp === targetTemp && prevRoomState.targetMode === target.mode);
+  const currentTempAttr = Number.parseFloat(s.attributes.temperature);
+  const canHoldBlip = holdSensorBlip && (samePrevTarget || (s.state === target.mode && !Number.isNaN(currentTempAttr)));
+  const effectiveTemp = canHoldBlip
+    ? (samePrevTarget ? prevRoomState.setpoint : currentTempAttr)
+    : getEffectiveTemp(ac, targetTemp, target.mode, target.time, !sensorError);
+  const effectiveFan = canHoldBlip
+    ? (target.fan === 'auto' ? clampFan(prevRoomState?.fan || s.attributes.fan_mode || target.fan, maxFan) : target.fan)
+    : getEffectiveFan(ac, target.fan, targetTemp, target.mode, !sensorError, maxFan);
   const rs = state.roomState[ac.entity_id];
   const base = getBaseSensorId(ac.entity_id);
   const hzVal = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
