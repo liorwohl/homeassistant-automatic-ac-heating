@@ -25,7 +25,7 @@ const MAX_OUTDOOR_AGE_HOURS = 4;                  // Mark outdoor temp sensor as
 const RATE_LIMIT_MINUTES = 5;                     // Wait at least this long between 0.5°C setpoint tweaks in cruise mode
 const COAST_WAKEUP_HOLD_MINUTES = 10;             // Hold seeded intake & block downward steps while compressor warms up after coast
 const COAST_WAKEUP_MAX_GAP = 7;                   // Cap coast-wake internal seed at room + this delta (prevents over-seeding warm/stale acTemp)
-const STUCK_SENSOR_MINUTES = 20;                  // Wait this long before flagging/ignoring a frozen AC sensor (acTemp, T2, Hz, kWh)
+const STUCK_SENSOR_MINUTES = 20;                  // Wait this long before flagging/ignoring a frozen AC sensor (acTemp, indoorCoil, Hz, kWh)
 const HEALTH_ALERT_REPEAT_MINUTES = 20;           // Repeat active health notifications every X minutes until recovered
 const HEARTBEAT_MINUTES = 15;                     // How often to print a full status summary to the logs
 const OFFLINE_DEBOUNCE_MINUTES = 5;               // Wait this long before alerting that an AC is offline
@@ -45,8 +45,10 @@ const COAST_HYSTERESIS = 0.2;                     // Exit coast only once room d
 const OUTDOOR_TREND_DELTA = 0.5;                  // Outdoor temp change (°C) required to flip trend up/down (ignores jitter)
 const CRUISE_DEADBAND_RATIO = 0.7;                // Require desired setpoint to move >= 0.7 * step (0.35°C) before stepping in cruise
 const CRUISE_MAX_STEPUP_HZ = 55;                  // Block upward cruise setpoint steps when compressor is already >= this Hz (protects COP)
+const OUTDOOR_COIL_FROST_HOLD_TEMP = 1;           // Block upward cruise steps when outdoor coil temp is below this temp (°C)
+const OUTDOOR_COIL_FROST_HOLD_MAX_ERROR = 1.2;    // Release outdoor-coil frost hold if room drops >= this much (°C) below target
 
-// Auto fan speed defaults (can be overridden per AC in UI; ignored if entity has no hz or t2)
+// Auto fan speed defaults (can be overridden per AC in UI; ignored if entity has no hz or indoor coil sensor)
 const FAN_HYSTERESIS = 0.2;                       // Buffer (°C) before stepping auto fan down on room-temp demand
 const FAN_HOLD_MINUTES = 5;                       // Minimum time to hold a fan speed before changing again (prevents hunting)
 const FAN_STARTUP_SURGE_MINUTES = 2;              // Ignore high-Hz fan jump briefly after waking from 0 Hz (prevents startup fan spikes)
@@ -57,14 +59,14 @@ const DEFAULT_CEILING_POOL_DELTA = 8;             // Default ceiling intake vs r
 const COIL_OVERHEAT_OFFSET = 28;                  // Auto coil overheat threshold: targetTemp + 28°C (e.g. 18°C -> 46°C, 21°C -> 49°C)
 const COIL_OVERHEAT_MIN = 42;                     // Lower bound (°C) for auto coil overheat guard
 const COIL_OVERHEAT_MAX = 52;                     // Upper bound (°C) for auto coil overheat guard (below hardware high-pressure derating)
-const COIL_STEPDOWN_DELTA = 2;                    // Step setpoint down by 0.5°C every 5m during coil-hold if T2 stays >= overheatTemp + this delta
+const COIL_STEPDOWN_DELTA = 2;                    // Step setpoint down by 0.5°C every 5m during coil-hold if indoor coil stays >= overheatTemp + this delta
 const COIL_OVERHEAT_RELEASE_DELTA = 8;            // Hysteresis (°C) below coil overheat threshold before releasing HIGH fan
 const FAN_RANKS = { low: 0, medium: 1, high: 2 }; // Numeric order used to clamp auto fan to a block's Max Auto Fan
 
 // Defrost detection (°C)
 const DEFROST_DROP_DELTA = 4;                     // Freeze setpoint/fan if AC intake temp (acTemp) suddenly drops by this much
-const T2_DEFROST_DROP_DELTA = 8;                  // Freeze setpoint/fan immediately if indoor coil temp (T2) drops by this much
-const T2_DEFROST_MAX_TEMP = 28;                   // Require T2 below this temp for drop-based defrost hold (avoids fan-up false traps)
+const INDOOR_COIL_DEFROST_DROP_DELTA = 8;         // Freeze setpoint/fan immediately if indoor coil temp drops by this much
+const INDOOR_COIL_DEFROST_MAX_TEMP = 28;          // Require indoor coil below this temp for drop-based defrost hold (avoids fan-up false traps)
 
 // Notification styling by severity (separate Android channels so HIGH/MEDIUM/LOW keep their own priority)
 const HEALTH_SEVERITY = {
@@ -320,13 +322,13 @@ function formatClimateContext(entityId, s) {
   const ac = state.config.acs.find(a => a.entity_id === entityId);
   const base = getBaseSensorId(entityId);
   const hz = state.states[`${base}_compressor_frequency`]?.state;
-  const t2 = state.states[`${base}_indoor_coil_temperature`]?.state;
+  const indoorCoilTemp = state.states[`${base}_indoor_coil_temperature`]?.state;
   const parts = [
     s?.attributes?.temperature !== undefined ? `sp=${s.attributes.temperature}°C` : '',
     s?.attributes?.current_temperature !== undefined ? `acTemp=${s.attributes.current_temperature}°C` : '',
     ac?.temp_sensor && state.states[ac.temp_sensor] ? `room=${state.states[ac.temp_sensor].state}°C` : '',
     hz !== undefined ? `hz=${hz}` : '',
-    t2 !== undefined ? `t2=${t2}°C` : '',
+    indoorCoilTemp !== undefined ? `indoorCoil=${indoorCoilTemp}°C` : '',
     state.roomState[entityId]?.modeTag ? `mode=${state.roomState[entityId].modeTag}` : ''
   ].filter(Boolean);
   return parts.length ? ` (${parts.join(' ')})` : '';
@@ -526,7 +528,7 @@ export function getEnergyInfo(acEntityId, now) {
 }
 
 // Accumulate time-weighted hourly COP/cycle stats per AC and log a [COP] summary every hour
-export function recordCopTick(ac, s, rs, hz, t2, now, targetTemp) {
+export function recordCopTick(ac, s, rs, hz, indoorCoilTemp, now, targetTemp) {
   const id = ac.entity_id;
   const rawKwh = Number.parseFloat(state.states[`${getBaseSensorId(id)}_total_energy_consumption`]?.state);
   const curAction = s.attributes?.hvac_action || (!Number.isNaN(hz) ? (hz > 0 ? 'heating' : 'idle') : 'unknown');
@@ -534,7 +536,7 @@ export function recordCopTick(ac, s, rs, hz, t2, now, targetTemp) {
   const fresh = () => ({
     startTs: now, lastTs: now, startKwh: rawKwh, lastAction: curAction,
     runMs: 0, idleMs: 0, defMs: 0, highHzMs: 0, cycles: 0,
-    hzSum: 0, hzMs: 0, hzMax: 0, t2Sum: 0, t2Ms: 0, t2Max: -Infinity,
+    hzSum: 0, hzMs: 0, hzMax: 0, indoorCoilSum: 0, indoorCoilMs: 0, indoorCoilMax: -Infinity,
     gapSum: 0, gapMs: 0, roomSum: 0, roomMs: 0
   });
 
@@ -570,10 +572,10 @@ export function recordCopTick(ac, s, rs, hz, t2, now, targetTemp) {
       st.hzMax = Math.max(st.hzMax, hz);
       if (hz >= CRUISE_MAX_STEPUP_HZ) { st.highHzMs += dt; }
     }
-    if (!Number.isNaN(t2)) {
-      st.t2Sum += t2 * dt;
-      st.t2Ms += dt;
-      st.t2Max = Math.max(st.t2Max, t2);
+    if (!Number.isNaN(indoorCoilTemp)) {
+      st.indoorCoilSum += indoorCoilTemp * dt;
+      st.indoorCoilMs += dt;
+      st.indoorCoilMax = Math.max(st.indoorCoilMax, indoorCoilTemp);
     }
     if (!Number.isNaN(rawRoom) && !Number.isNaN(rawInternal)) {
       st.gapSum += (rawInternal - rawRoom) * dt;
@@ -592,7 +594,7 @@ export function recordCopTick(ac, s, rs, hz, t2, now, targetTemp) {
   const hiM = toM(st.highHzMs);
   const metrics = [
     st.hzMs > 0 ? `hz=${Math.round(st.hzSum / st.hzMs)}/${st.hzMax}${hiM > 0 ? `(>=${CRUISE_MAX_STEPUP_HZ}:${hiM}m)` : ''}` : '',
-    st.t2Ms > 0 ? `t2=${(st.t2Sum / st.t2Ms).toFixed(1)}/${st.t2Max.toFixed(1)}°C` : '',
+    st.indoorCoilMs > 0 ? `indoorCoil=${(st.indoorCoilSum / st.indoorCoilMs).toFixed(1)}/${st.indoorCoilMax.toFixed(1)}°C` : '',
     st.gapMs > 0 ? `gap=${(st.gapSum / st.gapMs).toFixed(1)}°C` : '',
     st.roomMs > 0 ? `room=${(st.roomSum / st.roomMs).toFixed(2)}/${targetTemp}°C` : ''
   ].filter(Boolean).join(' ');
@@ -628,7 +630,7 @@ export function getSensorError(sensorId, maxAgeHours = MAX_SENSOR_AGE_HOURS) {
   return `Stale ${Number.isFinite(ageInHours) ? ageInHours.toFixed(1) : '?'}h (${rawVal}°C)`;
 }
 
-// Return true once a monitored AC sensor (t2 or hz) has been flagged frozen for >= STUCK_SENSOR_MINUTES
+// Return true once a monitored AC sensor (indoor_coil or hz) has been flagged frozen for >= STUCK_SENSOR_MINUTES
 function isSensorFrozen(type, entityId, now) {
   const entry = state.healthAlerts[`${type}:${entityId}`];
   return Boolean(entry && (now - entry.since) >= STUCK_SENSOR_MINUTES * MINUTE_MS);
@@ -670,18 +672,19 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
 
   const base = getBaseSensorId(acConfig.entity_id);
   const now = Date.now();
-  const t2Frozen = isSensorFrozen('t2', acConfig.entity_id, now);
+  const indoorCoilFrozen = isSensorFrozen('indoor_coil', acConfig.entity_id, now);
   const hzFrozen = isSensorFrozen('hz', acConfig.entity_id, now);
-  const rawT2 = t2Frozen ? NaN : Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
+  const indoorCoilTemp = indoorCoilFrozen ? NaN : Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
+  const outdoorCoilTemp = Number.parseFloat(state.states[base + '_outdoor_coil_temperature']?.state);
   const inCoastWakeup = Boolean(sameTarget && prev.coastWokeAt && (now - prev.coastWokeAt) < COAST_WAKEUP_HOLD_MINUTES * MINUTE_MS);
 
-  // Hold setpoint during defrost (explicit hvac_action, T2 < 15°C, or >=4°C intake / >=8°C T2 drop while compressor is running)
+  // Hold setpoint during defrost (explicit hvac_action, indoor coil < 15°C, or >=4°C intake / >=8°C indoor coil drop while compressor is running)
   const hz = hzFrozen ? NaN : Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
   const compressorOff = !Number.isNaN(hz) && hz === 0;
   const isIdle = compressorOff || attributes?.hvac_action === 'idle';
-  const isCoilDrop = !compressorOff && prev?.modeTag !== 'coast' && !inCoastWakeup && (Number.isNaN(rawT2) || rawT2 < T2_DEFROST_MAX_TEMP) && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
-  const isT2Drop = prev?.modeTag !== 'coast' && !Number.isNaN(rawT2) && (rawT2 < 15 || (!compressorOff && rawT2 < T2_DEFROST_MAX_TEMP && typeof prev?.t2 === 'number' && rawT2 <= prev.t2 - T2_DEFROST_DROP_DELTA));
-  if (targetMode === 'heat' && sameTarget && (attributes?.hvac_action === 'defrosting' || isCoilDrop || isT2Drop)) {
+  const isIntakeDrop = !compressorOff && prev?.modeTag !== 'coast' && !inCoastWakeup && (Number.isNaN(indoorCoilTemp) || indoorCoilTemp < INDOOR_COIL_DEFROST_MAX_TEMP) && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
+  const isIndoorCoilDrop = prev?.modeTag !== 'coast' && !Number.isNaN(indoorCoilTemp) && (indoorCoilTemp < 15 || (!compressorOff && indoorCoilTemp < INDOOR_COIL_DEFROST_MAX_TEMP && typeof prev?.indoorCoilTemp === 'number' && indoorCoilTemp <= prev.indoorCoilTemp - INDOOR_COIL_DEFROST_DROP_DELTA));
+  if (targetMode === 'heat' && sameTarget && (attributes?.hvac_action === 'defrosting' || isIntakeDrop || isIndoorCoilDrop)) {
     state.roomState[acConfig.entity_id] = {
       ...prev,
       rawRoom,
@@ -723,7 +726,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     internal = Math.max(rawInternal, Math.min(rawInternal - heatOffset, rawRoom + COAST_WAKEUP_MAX_GAP));
   }
 
-  const rawError = targetTemp - rawRoom;
+  const rawError = Number((targetTemp - rawRoom).toFixed(4));
   const error = targetTemp - room;
   const nearTargetTaper = 0.4;
   const effectiveMultiplier = error > 0
@@ -770,10 +773,11 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       const minSinceChange = resumingActive ? RATE_LIMIT_MINUTES : Math.max(0, (now - prev.lastChange) / MINUTE_MS);
       const diff = desired - baseSetpoint;
       const holdWakeupDip = inCoastWakeup && diff < 0 && rawError > 0;
-      const holdPreDefrostIdle = isIdle && !Number.isNaN(rawT2) && rawT2 >= 35 && diff > 0;
+      const holdPreDefrostIdle = isIdle && !Number.isNaN(indoorCoilTemp) && indoorCoilTemp >= 35 && diff > 0;
       const holdHighHz = targetMode === 'heat' && !Number.isNaN(hz) && hz >= CRUISE_MAX_STEPUP_HZ && diff > 0;
+      const holdFrost = targetMode === 'heat' && !Number.isNaN(outdoorCoilTemp) && outdoorCoilTemp < OUTDOOR_COIL_FROST_HOLD_TEMP && rawError < OUTDOOR_COIL_FROST_HOLD_MAX_ERROR && diff > 0;
       const holdExitUp = sameTarget && (prev.modeTag === 'defrost-hold' || prev.modeTag === 'coil-hold') && diff > 0;
-      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdPreDefrostIdle || holdHighHz || holdExitUp) {
+      if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdPreDefrostIdle || holdHighHz || holdFrost || holdExitUp) {
         nextSetpoint = baseSetpoint;
         lastChange = holdExitUp ? now : (resumingActive ? 0 : prev.lastChange);
       } else {
@@ -791,8 +795,8 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
     const ceilingOn = Number.isNaN(poolDeltaCfg) ? DEFAULT_CEILING_POOL_DELTA : poolDeltaCfg;
     const isSaturated = (prev?.modeTag === 'coil-hold' && isIdle)
-      || (!Number.isNaN(rawT2)
-        ? (prev?.modeTag === 'coil-hold' ? rawT2 >= overheatTemp - 4 : rawT2 >= overheatTemp)
+      || (!Number.isNaN(indoorCoilTemp)
+        ? (prev?.modeTag === 'coil-hold' ? indoorCoilTemp >= overheatTemp - 4 : indoorCoilTemp >= overheatTemp)
         : (prev?.modeTag === 'coil-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn));
 
     if (isSaturated) {
@@ -801,7 +805,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
         nextSetpoint = capped;
         lastChange = capped !== holdSetpoint ? now : holdLastChange;
       } else if (nextSetpoint >= holdSetpoint) {
-        const severeOverheat = !Number.isNaN(rawT2) && !isIdle && rawT2 >= overheatTemp + COIL_STEPDOWN_DELTA;
+        const severeOverheat = !Number.isNaN(indoorCoilTemp) && !isIdle && indoorCoilTemp >= overheatTemp + COIL_STEPDOWN_DELTA;
         const minSinceHoldChange = resumingActive ? RATE_LIMIT_MINUTES : Math.max(0, (now - holdLastChange) / MINUTE_MS);
         if (severeOverheat && minSinceHoldChange >= RATE_LIMIT_MINUTES && holdSetpoint > minTemp) {
           nextSetpoint = Number((Math.max(minTemp, holdSetpoint - step)).toFixed(1));
@@ -828,7 +832,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     lastTick: now,
     lastChange,
     modeTag,
-    t2: Number.isNaN(rawT2) ? (t2Frozen ? undefined : prev?.t2) : rawT2,
+    indoorCoilTemp: Number.isNaN(indoorCoilTemp) ? (indoorCoilFrozen ? undefined : prev?.indoorCoilTemp) : indoorCoilTemp,
     fanChangedAt: sameTarget ? prev?.fanChangedAt : 0,
     lastZeroHzAt: isIdle ? now : (sameTarget ? (prev?.lastZeroHzAt ?? 0) : 0),
     coastWokeAt: wakingFromCoast ? now : (sameTarget && modeTag !== 'coast' ? (prev?.coastWokeAt ?? 0) : 0),
@@ -857,7 +861,7 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   const base = getBaseSensorId(acConfig.entity_id);
   const now = Date.now();
   const hz = isSensorFrozen('hz', acConfig.entity_id, now) ? NaN : Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
-  const rawT2 = isSensorFrozen('t2', acConfig.entity_id, now) ? NaN : (rs?.t2 ?? Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state));
+  const indoorCoilTemp = isSensorFrozen('indoor_coil', acConfig.entity_id, now) ? NaN : (rs?.indoorCoilTemp ?? Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state));
   const rawInternal = rs?.rawInternal ?? Number.parseFloat(state.states[acConfig.entity_id]?.attributes?.current_temperature);
   const hvacAction = state.states[acConfig.entity_id]?.attributes?.hvac_action;
   const compressorOff = hvacAction === 'idle' || (!Number.isNaN(hz) && hz === 0);
@@ -877,7 +881,7 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   const inStartupSurge = Boolean(rs?.lastZeroHzAt && (now - rs.lastZeroHzAt) < FAN_STARTUP_SURGE_MINUTES * MINUTE_MS);
 
   const overheatTemp = getCoilOverheatTemp(targetTemp);
-  const hasOverheat = targetMode === 'heat' && !Number.isNaN(rawT2);
+  const hasOverheat = targetMode === 'heat' && !Number.isNaN(indoorCoilTemp);
   const overheatOff = overheatTemp - COIL_OVERHEAT_RELEASE_DELTA;
   const activeHeating = targetMode === 'heat' && (!hvacAction || hvacAction === 'heating') && rawRoom < targetTemp;
   const ceilingGap = activeHeating && !Number.isNaN(rawInternal) ? rawInternal - rawRoom : 0;
@@ -886,13 +890,13 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   if (isIdle) {
     fan = 'low';
   } else if (compressorOff && demand > 0 && prevFan && prevFan !== 'low' && demand < FAST_WARMUP_DELTA) {
-    // Hold active cruise fan during brief 0 Hz pauses while still below target (prevents high -> low -> high churn & startup T2 spikes)
+    // Hold active cruise fan during brief 0 Hz pauses while still below target (prevents high -> low -> high churn & startup indoor-coil spikes)
     fan = prevFan;
   } else {
     const highByDemand = demand >= FAST_WARMUP_DELTA || (prevFan === 'high' && demand >= FAST_WARMUP_DELTA - FAN_HYSTERESIS);
     const highByHz = !Number.isNaN(hz) && ((!inStartupSurge && hz >= highHzOn) || (prevFan === 'high' && hz >= highHzOff));
     const highByCeiling = ceilingGap >= ceilingOn || (prevFan === 'high' && ceilingGap >= ceilingOff);
-    const highByCoil = hasOverheat && (rawT2 >= overheatTemp || (prevFan === 'high' && rawT2 >= overheatOff));
+    const highByCoil = hasOverheat && (indoorCoilTemp >= overheatTemp || (prevFan === 'high' && indoorCoilTemp >= overheatOff));
 
     const medByDemand = demand >= COAST_DELTA || (prevFan === 'medium' && demand >= COAST_DELTA - FAN_HYSTERESIS);
     const medByHz = !Number.isNaN(hz) && (hz >= FAN_MED_HZ || (prevFan === 'medium' && hz >= FAN_MED_HZ_RELEASE));
@@ -1024,7 +1028,7 @@ function evaluateDataHealth(timeStr, now, actions) {
   for (const ac of state.config.acs) {
     const id = ac.entity_id;
     const target = getTargetBlock(id, timeStr);
-    const runtimeKeys = [`ac_temp:${id}`, `t2:${id}`, `hz:${id}`, `kwh:${id}`];
+    const runtimeKeys = [`ac_temp:${id}`, `indoor_coil:${id}`, `hz:${id}`, `kwh:${id}`];
     if (!target) {
       for (const k of [`ac_offline:${id}`, `room_sensor:${id}`, ...runtimeKeys]) {
         clearHealthAlert(k, actions);
@@ -1062,47 +1066,47 @@ function evaluateDataHealth(timeStr, now, actions) {
     const overheat = getCoilOverheatTemp(Number.parseFloat(target.temp));
     const acTemp = Number.parseFloat(s.attributes?.current_temperature);
     const room = Number.parseFloat(state.states[ac.temp_sensor]?.state);
-    const t2S = state.states[`${base}_indoor_coil_temperature`]?.state;
-    const hzS = state.states[`${base}_compressor_frequency`]?.state;
-    const kwhS = state.states[`${base}_total_energy_consumption`]?.state;
-    const t2 = Number.parseFloat(t2S);
-    const hz = Number.parseFloat(hzS);
-    const kwh = Number.parseFloat(kwhS);
+    const indoorCoilState = state.states[`${base}_indoor_coil_temperature`]?.state;
+    const compressorHzState = state.states[`${base}_compressor_frequency`]?.state;
+    const energyKwhState = state.states[`${base}_total_energy_consumption`]?.state;
+    const indoorCoilTemp = Number.parseFloat(indoorCoilState);
+    const hz = Number.parseFloat(compressorHzState);
+    const kwh = Number.parseFloat(energyKwhState);
 
     // 3. AC internal temp (acTemp) glitchy or frozen (HIGH, 20m)
     const acGlitch = acTemp < 5 || acTemp > 40;
-    const acFrozen = (hz >= 25 && t2 >= 35 && acTemp <= room + 2.5) || (hz === 0 && acTemp >= t2 + 1.5);
+    const acFrozen = (hz >= 25 && indoorCoilTemp >= 35 && acTemp <= room + 2.5) || (hz === 0 && acTemp >= indoorCoilTemp + 1.5);
     trackHealth(`ac_temp:${id}`, acGlitch || acFrozen, acTemp, {
       debounce: STUCK_SENSOR_MINUTES, resetOnChange: !acGlitch, sev: 'HIGH', icon: 'mdi:thermometer-alert', entityId: id,
       title: `${name} acTemp stuck`, actions: [restartBtn(id), reloadBtn(id)],
-      msg: m => `Stuck at ${acTemp}°C for ${m}m (room ${room}, T2 ${t2}, ${hz}Hz). Restart AC, reload, or flip breaker.`
+      msg: m => `Stuck at ${acTemp}°C for ${m}m (room ${room}, indoor coil ${indoorCoilTemp}°C, ${hz}Hz). Restart AC, reload, or flip breaker.`
     }, now, actions);
 
-    // 4. Indoor coil temp (T2) unavailable or frozen (HIGH, 20m; ignored by control once frozen)
-    const t2Unavail = isUnavail(t2S);
+    // 4. Indoor coil temp unavailable or frozen (HIGH, 20m; ignored by control once frozen)
+    const indoorCoilUnavailable = isUnavail(indoorCoilState);
     const trulyIdle = (hz === 0 || s.attributes?.hvac_action === 'idle') && !(acTemp > room + 3);
-    trackHealth(`t2:${id}`, t2Unavail || t2 < 15 || (t2 >= overheat && trulyIdle), t2Unavail ? 'unavail' : t2, {
-      debounce: STUCK_SENSOR_MINUTES, resetOnChange: !t2Unavail, sev: 'HIGH', icon: 'mdi:radiator-disabled', entityId: id,
-      title: `${name} T2 stuck`, actions: [reloadBtn(id), restartBtn(id)],
-      msg: m => `${t2Unavail ? t2S : `Stuck at ${t2}°C`} for ${m}m (ceiling fallback). Reload, restart AC, or flip breaker.`
+    trackHealth(`indoor_coil:${id}`, indoorCoilUnavailable || indoorCoilTemp < 15 || (indoorCoilTemp >= overheat && trulyIdle), indoorCoilUnavailable ? 'unavail' : indoorCoilTemp, {
+      debounce: STUCK_SENSOR_MINUTES, resetOnChange: !indoorCoilUnavailable, sev: 'HIGH', icon: 'mdi:radiator-disabled', entityId: id,
+      title: `${name} indoor coil stuck`, actions: [reloadBtn(id), restartBtn(id)],
+      msg: m => `${indoorCoilUnavailable ? indoorCoilState : `Stuck at ${indoorCoilTemp}°C`} for ${m}m (ceiling fallback). Reload, restart AC, or flip breaker.`
     }, now, actions);
 
     // 5. Compressor Hz unavailable or frozen (MEDIUM, 20m; ignored by control once frozen)
-    const hzUnavail = isUnavail(hzS);
-    const hzZeroHot = hz === 0 && t2 >= 35 && (s.attributes?.hvac_action === 'heating' || acTemp > room + 3);
-    const hzHighCold = hz >= 25 && t2 >= 15 && t2 < 28 && t2 <= acTemp + 1.5;
+    const hzUnavail = isUnavail(compressorHzState);
+    const hzZeroHot = hz === 0 && indoorCoilTemp >= 35 && (s.attributes?.hvac_action === 'heating' || acTemp > room + 3);
+    const hzHighCold = hz >= 25 && indoorCoilTemp >= 15 && indoorCoilTemp < 28 && indoorCoilTemp <= acTemp + 1.5;
     trackHealth(`hz:${id}`, hzUnavail || hzZeroHot || hzHighCold, hzUnavail ? 'unavail' : hz, {
       debounce: STUCK_SENSOR_MINUTES, resetOnChange: !hzUnavail, sev: 'MEDIUM', icon: 'mdi:sine-wave', entityId: id,
       title: `${name} Hz stuck`, actions: [reloadBtn(id), restartBtn(id)],
-      msg: m => `${hzUnavail ? hzS : `Stuck at ${hz}Hz`} for ${m}m (ignoring Hz). Reload, restart AC, or flip breaker.`
+      msg: m => `${hzUnavail ? compressorHzState : `Stuck at ${hz}Hz`} for ${m}m (ignoring Hz). Reload, restart AC, or flip breaker.`
     }, now, actions);
 
     // 6. Energy counter (kWh) unavailable or frozen while heating (LOW, 20m)
-    const kwhUnavail = isUnavail(kwhS);
-    trackHealth(`kwh:${id}`, kwhUnavail || (!Number.isNaN(kwh) && (hz >= 20 || t2 >= 35)), kwhUnavail ? 'unavail' : kwh, {
+    const kwhUnavail = isUnavail(energyKwhState);
+    trackHealth(`kwh:${id}`, kwhUnavail || (!Number.isNaN(kwh) && (hz >= 20 || indoorCoilTemp >= 35)), kwhUnavail ? 'unavail' : kwh, {
       debounce: STUCK_SENSOR_MINUTES, resetOnChange: !kwhUnavail, sev: 'LOW', icon: 'mdi:flash-alert', entityId: id,
       title: `${name} kWh frozen`, actions: [reloadBtn(id)],
-      msg: m => `${kwhUnavail ? kwhS : `Stuck at ${kwh} kWh`} for ${m}m (heating OK). Reload integration.`
+      msg: m => `${kwhUnavail ? energyKwhState : `Stuck at ${kwh} kWh`} for ${m}m (heating OK). Reload integration.`
     }, now, actions);
   }
 
@@ -1269,18 +1273,18 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   const rs = state.roomState[ac.entity_id];
   const base = getBaseSensorId(ac.entity_id);
   const hzVal = Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
-  const t2Val = Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
-  const t3Val = Number.parseFloat(state.states[base + '_outdoor_coil_temperature']?.state);
+  const indoorCoilTemp = Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state);
+  const outdoorCoilTemp = Number.parseFloat(state.states[base + '_outdoor_coil_temperature']?.state);
   const hzInfo = Number.isNaN(hzVal) ? '' : ` hz=${hzVal}`;
-  const t2Info = Number.isNaN(t2Val) ? '' : ` t2=${t2Val}°C`;
-  const t3Info = Number.isNaN(t3Val) ? '' : ` t3=${t3Val}°C`;
+  const indoorCoilInfo = Number.isNaN(indoorCoilTemp) ? '' : ` indoorCoil=${indoorCoilTemp}°C`;
+  const outdoorCoilInfo = Number.isNaN(outdoorCoilTemp) ? '' : ` outdoorCoil=${outdoorCoilTemp}°C`;
   const energyInfo = getEnergyInfo(ac.entity_id, now);
   const actionInfo = s.attributes.hvac_action ? ` action=${s.attributes.hvac_action}` : '';
   const sensorInfo = (rs
     ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
-    : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + hzInfo + t2Info + t3Info + actionInfo + energyInfo;
+    : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + hzInfo + indoorCoilInfo + outdoorCoilInfo + actionInfo + energyInfo;
   if (target.mode === 'heat' && s.state === 'heat') {
-    recordCopTick(ac, s, rs, hzVal, t2Val, now, targetTemp);
+    recordCopTick(ac, s, rs, hzVal, indoorCoilTemp, now, targetTemp);
   }
 
   if (rs && prevMode && prevMode !== rs.modeTag) {
