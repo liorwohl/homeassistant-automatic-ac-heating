@@ -46,7 +46,9 @@ const OUTDOOR_TREND_DELTA = 0.5;                  // Outdoor temp change (°C) r
 const CRUISE_DEADBAND_RATIO = 0.7;                // Require desired setpoint to move >= 0.7 * step (0.35°C) before stepping in cruise
 const CRUISE_MAX_STEPUP_HZ = 55;                  // Block upward cruise setpoint steps when compressor is already >= this Hz (protects COP)
 const OUTDOOR_COIL_FROST_HOLD_TEMP = 1;           // Block upward cruise steps when outdoor coil temp is below this temp (°C)
-const OUTDOOR_COIL_FROST_HOLD_MAX_ERROR = 1.2;    // Release outdoor-coil frost hold if room drops >= this much (°C) below target
+const COLD_SNAP_RAMP_START_ERROR = 1.2;           // Room gap (°C) below target where frost hold releases and Hz/coil ceilings start sliding up
+const COLD_SNAP_HZ_PER_DEGREE = 20;               // Extra compressor Hz ceiling allowed per °C past COLD_SNAP_RAMP_START_ERROR (1.5°C -> 61, 2.0°C -> 71, 2.5°C -> 81 Hz)
+const COLD_SNAP_COIL_DEG_PER_DEGREE = 4;          // Extra indoor-coil overheat ceiling (°C) allowed per °C past COLD_SNAP_RAMP_START_ERROR (capped at COIL_OVERHEAT_MAX)
 
 // Auto fan speed defaults (can be overridden per AC in UI; ignored if entity has no hz or indoor coil sensor)
 const FAN_HYSTERESIS = 0.2;                       // Buffer (°C) before stepping auto fan down on room-temp demand
@@ -62,11 +64,14 @@ const COIL_OVERHEAT_MAX = 52;                     // Upper bound (°C) for auto 
 const COIL_STEPDOWN_DELTA = 2;                    // Step setpoint down by 0.5°C every 5m during coil-hold if indoor coil stays >= overheatTemp + this delta
 const COIL_OVERHEAT_RELEASE_DELTA = 8;            // Hysteresis (°C) below coil overheat threshold before releasing HIGH fan
 const FAN_RANKS = { low: 0, medium: 1, high: 2 }; // Numeric order used to clamp auto fan to a block's Max Auto Fan
+const MAX_FAN_OVERRIDE_ERROR = 2.5;               // Lift a block's max_fan cap (e.g. medium -> high) in heat mode if room drops >= this much (°C) below target
 
 // Defrost detection (°C)
 const DEFROST_DROP_DELTA = 4;                     // Freeze setpoint/fan if AC intake temp (acTemp) suddenly drops by this much
 const INDOOR_COIL_DEFROST_DROP_DELTA = 8;         // Freeze setpoint/fan immediately if indoor coil temp drops by this much
-const INDOOR_COIL_DEFROST_MAX_TEMP = 28;          // Require indoor coil below this temp for drop-based defrost hold (avoids fan-up false traps)
+const INDOOR_COIL_DEFROST_OFFSET = 14;            // Auto indoor-coil defrost ceiling: targetTemp + 14°C (e.g. 18°C -> 32°C, 21°C -> 35°C)
+const INDOOR_COIL_DEFROST_MIN = 28;               // Lower bound (°C) for indoor-coil drop-based defrost hold
+const INDOOR_COIL_DEFROST_MAX = 36;               // Upper bound (°C) for indoor-coil drop-based defrost hold (avoids fan-up false traps)
 
 // Notification styling by severity (separate Android channels so HIGH/MEDIUM/LOW keep their own priority)
 const HEALTH_SEVERITY = {
@@ -148,6 +153,11 @@ function getAcTempBounds(attributes) {
 // Derive coil overheat threshold relative to target temp (adapts automatically to any target)
 function getCoilOverheatTemp(targetTemp) {
   return Math.min(COIL_OVERHEAT_MAX, Math.max(COIL_OVERHEAT_MIN, targetTemp + COIL_OVERHEAT_OFFSET));
+}
+
+// Derive indoor-coil defrost ceiling relative to target temp (adapts automatically to any target)
+function getIndoorCoilDefrostMaxTemp(targetTemp) {
+  return Math.min(INDOOR_COIL_DEFROST_MAX, Math.max(INDOOR_COIL_DEFROST_MIN, targetTemp + INDOOR_COIL_DEFROST_OFFSET));
 }
 
 // Resolve the swing_mode to enforce for a climate entity (null if AC does not report swing_mode)
@@ -682,8 +692,9 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const hz = hzFrozen ? NaN : Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
   const compressorOff = !Number.isNaN(hz) && hz === 0;
   const isIdle = compressorOff || attributes?.hvac_action === 'idle';
-  const isIntakeDrop = !compressorOff && prev?.modeTag !== 'coast' && !inCoastWakeup && (Number.isNaN(indoorCoilTemp) || indoorCoilTemp < INDOOR_COIL_DEFROST_MAX_TEMP) && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
-  const isIndoorCoilDrop = prev?.modeTag !== 'coast' && !Number.isNaN(indoorCoilTemp) && (indoorCoilTemp < 15 || (!compressorOff && indoorCoilTemp < INDOOR_COIL_DEFROST_MAX_TEMP && typeof prev?.indoorCoilTemp === 'number' && indoorCoilTemp <= prev.indoorCoilTemp - INDOOR_COIL_DEFROST_DROP_DELTA));
+  const defrostCoilMax = getIndoorCoilDefrostMaxTemp(targetTemp);
+  const isIntakeDrop = !compressorOff && prev?.modeTag !== 'coast' && !inCoastWakeup && (Number.isNaN(indoorCoilTemp) || indoorCoilTemp < defrostCoilMax) && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
+  const isIndoorCoilDrop = prev?.modeTag !== 'coast' && !Number.isNaN(indoorCoilTemp) && (indoorCoilTemp < 15 || (!compressorOff && indoorCoilTemp < defrostCoilMax && typeof prev?.indoorCoilTemp === 'number' && indoorCoilTemp <= prev.indoorCoilTemp - INDOOR_COIL_DEFROST_DROP_DELTA));
   if (targetMode === 'heat' && sameTarget && (attributes?.hvac_action === 'defrosting' || isIntakeDrop || isIndoorCoilDrop)) {
     state.roomState[acConfig.entity_id] = {
       ...prev,
@@ -727,6 +738,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   }
 
   const rawError = Number((targetTemp - rawRoom).toFixed(4));
+  const coldSnapExcess = targetMode === 'heat' ? Math.max(0, Number((rawError - COLD_SNAP_RAMP_START_ERROR).toFixed(4))) : 0;
   const error = targetTemp - room;
   const nearTargetTaper = 0.4;
   const effectiveMultiplier = error > 0
@@ -735,7 +747,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
 
   const inFastWarmup = sameTarget && prev.modeTag === 'fast-warmup';
   const warmupThreshold = inFastWarmup ? FAST_WARMUP_DELTA - FAST_WARMUP_HYSTERESIS : FAST_WARMUP_DELTA;
-  const overheatTemp = getCoilOverheatTemp(targetTemp);
+  const overheatTemp = Math.min(COIL_OVERHEAT_MAX, Number((getCoilOverheatTemp(targetTemp) + coldSnapExcess * COLD_SNAP_COIL_DEG_PER_DEGREE).toFixed(2)));
 
   const resumingActive = !prev
     && acState?.state === targetMode
@@ -774,8 +786,9 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       const diff = desired - baseSetpoint;
       const holdWakeupDip = inCoastWakeup && diff < 0 && rawError > 0;
       const holdPreDefrostIdle = isIdle && !Number.isNaN(indoorCoilTemp) && indoorCoilTemp >= 35 && diff > 0;
-      const holdHighHz = targetMode === 'heat' && !Number.isNaN(hz) && hz >= CRUISE_MAX_STEPUP_HZ && diff > 0;
-      const holdFrost = targetMode === 'heat' && !Number.isNaN(outdoorCoilTemp) && outdoorCoilTemp < OUTDOOR_COIL_FROST_HOLD_TEMP && rawError < OUTDOOR_COIL_FROST_HOLD_MAX_ERROR && diff > 0;
+      const maxStepupHz = CRUISE_MAX_STEPUP_HZ + coldSnapExcess * COLD_SNAP_HZ_PER_DEGREE;
+      const holdHighHz = targetMode === 'heat' && !Number.isNaN(hz) && hz >= maxStepupHz && diff > 0;
+      const holdFrost = targetMode === 'heat' && !Number.isNaN(outdoorCoilTemp) && outdoorCoilTemp < OUTDOOR_COIL_FROST_HOLD_TEMP && rawError < COLD_SNAP_RAMP_START_ERROR && diff > 0;
       const holdExitUp = sameTarget && (prev.modeTag === 'defrost-hold' || prev.modeTag === 'coil-hold') && diff > 0;
       if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdPreDefrostIdle || holdHighHz || holdFrost || holdExitUp) {
         nextSetpoint = baseSetpoint;
@@ -854,8 +867,12 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   }
 
   const prevFan = rs?.fan;
+  const demand = Number((targetMode === 'heat' ? targetTemp - rawRoom : rawRoom - targetTemp).toFixed(4));
+  const alreadyOverMaxFan = Boolean(prevFan && (FAN_RANKS[prevFan] ?? FAN_RANKS.low) > (FAN_RANKS[maxFan] ?? FAN_RANKS.high));
+  const overrideMaxFan = targetMode === 'heat' && (demand >= MAX_FAN_OVERRIDE_ERROR || (alreadyOverMaxFan && demand >= MAX_FAN_OVERRIDE_ERROR - FAN_HYSTERESIS));
+  const effectiveMaxFan = overrideMaxFan ? 'high' : maxFan;
   if (rs?.modeTag === 'defrost-hold' && prevFan) {
-    return clampFan(prevFan, maxFan);
+    return clampFan(prevFan, effectiveMaxFan);
   }
 
   const base = getBaseSensorId(acConfig.entity_id);
@@ -868,7 +885,6 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   if (rs && compressorOff) {
     rs.lastZeroHzAt = now;
   }
-  const demand = targetMode === 'heat' ? targetTemp - rawRoom : rawRoom - targetTemp;
   const isIdle = rs?.modeTag === 'coast' || (demand <= 0 && compressorOff);
 
   const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
@@ -916,7 +932,7 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
     fan = prevFan;
   }
 
-  fan = clampFan(fan, maxFan);
+  fan = clampFan(fan, effectiveMaxFan);
 
   if (rs) {
     if (fan !== prevFan) {
