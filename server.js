@@ -429,6 +429,18 @@ function isBackupHeaterOn(entityState) {
   return Boolean(entityState && !['off', 'unavailable', 'unknown'].includes(entityState.state));
 }
 
+// Format configured backup heater status and active cold timer for heartbeat logs
+function getBackupHeaterInfo(now) {
+  const entityId = state.config.backup_heater;
+  if (!entityId) {
+    return '';
+  }
+  const st = state.states[entityId]?.state || 'missing';
+  const coldMins = state.backupState.coldSince ? Math.round((now - state.backupState.coldSince) / MINUTE_MS) : 0;
+  const suffix = coldMins > 0 ? `(cold ${coldMins}m)` : (state.backupState.promptType ? `(prompt=${state.backupState.promptType}${state.backupState.declined ? ':no' : ''})` : '');
+  return ` backup=${st}${suffix}`;
+}
+
 // Turn the configured backup heater on or off (supports climate.* thermostats/ACs and switch.* smart plugs)
 function setBackupHeater(ws, turnOn) {
   const entityId = state.config.backup_heater;
@@ -465,13 +477,17 @@ function setBackupHeater(ws, turnOn) {
 // Dismiss backup heater prompt and reset prompt tracking
 function clearBackupPrompt(ws, resetCold = false) {
   const bs = state.backupState;
-  if (bs.promptType && !bs.declined) {
-    callService(ws, 'notify', 'notify', null, {
-      message: 'clear_notification',
-      data: { tag: BACKUP_PROMPT_TAG }
-    });
+  if (bs.promptType) {
+    log(`[BACKUP] Cleared prompt (${bs.promptType})`);
+    if (!bs.declined) {
+      callService(ws, 'notify', 'notify', null, {
+        message: 'clear_notification',
+        data: { tag: BACKUP_PROMPT_TAG }
+      });
+    }
   }
-  if (resetCold) {
+  if (resetCold && bs.coldSince) {
+    log('[BACKUP] Cold timer cleared');
     bs.coldSince = 0;
   }
   bs.promptType = null;
@@ -642,15 +658,16 @@ export function getEnergyInfo(acEntityId, now) {
 }
 
 // Accumulate time-weighted hourly COP/cycle stats per AC and log a [COP] summary every hour
-export function recordCopTick(ac, s, rs, hz, indoorCoilTemp, now, targetTemp) {
+export function recordCopTick(ac, s, rs, hz, indoorCoilTemp, now, targetTemp, outdoorCoilTemp = NaN) {
   const id = ac.entity_id;
   const rawKwh = Number.parseFloat(state.states[`${getBaseSensorId(id)}_total_energy_consumption`]?.state);
   const curAction = s.attributes?.hvac_action || (!Number.isNaN(hz) ? (hz > 0 ? 'heating' : 'idle') : 'unknown');
   const inDefrost = rs?.modeTag === 'defrost-hold' || curAction === 'defrosting';
   const fresh = () => ({
     startTs: now, lastTs: now, startKwh: rawKwh, lastAction: curAction,
-    runMs: 0, idleMs: 0, defMs: 0, highHzMs: 0, cycles: 0,
+    runMs: 0, idleMs: 0, defMs: 0, highHzMs: 0, frostHoldMs: 0, rampMs: 0, cycles: 0,
     hzSum: 0, hzMs: 0, hzMax: 0, indoorCoilSum: 0, indoorCoilMs: 0, indoorCoilMax: -Infinity,
+    outdoorCoilSum: 0, outdoorCoilMs: 0, outdoorCoilMin: Infinity,
     gapSum: 0, gapMs: 0, roomSum: 0, roomMs: 0
   });
 
@@ -691,6 +708,13 @@ export function recordCopTick(ac, s, rs, hz, indoorCoilTemp, now, targetTemp) {
       st.indoorCoilMs += dt;
       st.indoorCoilMax = Math.max(st.indoorCoilMax, indoorCoilTemp);
     }
+    if (!Number.isNaN(outdoorCoilTemp)) {
+      st.outdoorCoilSum += outdoorCoilTemp * dt;
+      st.outdoorCoilMs += dt;
+      st.outdoorCoilMin = Math.min(st.outdoorCoilMin, outdoorCoilTemp);
+    }
+    if (rs?.holdReason?.includes('frost')) { st.frostHoldMs += dt; }
+    if (rs?.coldSnapActive) { st.rampMs += dt; }
     if (!Number.isNaN(rawRoom) && !Number.isNaN(rawInternal)) {
       st.gapSum += (rawInternal - rawRoom) * dt;
       st.gapMs += dt;
@@ -706,11 +730,16 @@ export function recordCopTick(ac, s, rs, hz, indoorCoilTemp, now, targetTemp) {
 
   const toM = ms => Math.round(ms / MINUTE_MS);
   const hiM = toM(st.highHzMs);
+  const frostM = toM(st.frostHoldMs);
+  const rampM = toM(st.rampMs);
   const metrics = [
     st.hzMs > 0 ? `hz=${Math.round(st.hzSum / st.hzMs)}/${st.hzMax}${hiM > 0 ? `(>=${CRUISE_MAX_STEPUP_HZ}:${hiM}m)` : ''}` : '',
     st.indoorCoilMs > 0 ? `indoorCoil=${(st.indoorCoilSum / st.indoorCoilMs).toFixed(1)}/${st.indoorCoilMax.toFixed(1)}°C` : '',
+    st.outdoorCoilMs > 0 ? `outdoorCoil=${(st.outdoorCoilSum / st.outdoorCoilMs).toFixed(1)}/${st.outdoorCoilMin.toFixed(1)}°C` : '',
     st.gapMs > 0 ? `gap=${(st.gapSum / st.gapMs).toFixed(1)}°C` : '',
-    st.roomMs > 0 ? `room=${(st.roomSum / st.roomMs).toFixed(2)}/${targetTemp}°C` : ''
+    st.roomMs > 0 ? `room=${(st.roomSum / st.roomMs).toFixed(2)}/${targetTemp}°C` : '',
+    frostM > 0 ? `frostHold=${frostM}m` : '',
+    rampM > 0 ? `ramp=${rampM}m` : ''
   ].filter(Boolean).join(' ');
   const dKwh = !Number.isNaN(rawKwh) && !Number.isNaN(st.startKwh) ? Math.max(0, rawKwh - st.startKwh) : NaN;
   const outVal = getOutdoorTemp();
@@ -800,6 +829,11 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   const isIntakeDrop = !compressorOff && prev?.modeTag !== 'coast' && !inCoastWakeup && (Number.isNaN(indoorCoilTemp) || indoorCoilTemp < defrostCoilMax) && rawInternal <= prev?.internal - DEFROST_DROP_DELTA;
   const isIndoorCoilDrop = prev?.modeTag !== 'coast' && !Number.isNaN(indoorCoilTemp) && (indoorCoilTemp < 15 || (!compressorOff && indoorCoilTemp < defrostCoilMax && typeof prev?.indoorCoilTemp === 'number' && indoorCoilTemp <= prev.indoorCoilTemp - INDOOR_COIL_DEFROST_DROP_DELTA));
   if (targetMode === 'heat' && sameTarget && (attributes?.hvac_action === 'defrosting' || isIntakeDrop || isIndoorCoilDrop)) {
+    const defrostReason = attributes?.hvac_action === 'defrosting'
+      ? 'hvac_action'
+      : (isIndoorCoilDrop
+        ? (indoorCoilTemp < 15 ? 'indoorCoil<15°C' : `indoorCoilDrop(<${defrostCoilMax}°C)`)
+        : `intakeDrop(<${defrostCoilMax}°C)`);
     state.roomState[acConfig.entity_id] = {
       ...prev,
       rawRoom,
@@ -807,6 +841,9 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       blockTime,
       lastTick: now,
       modeTag: 'defrost-hold',
+      holdReason: null,
+      stepReason: null,
+      defrostReason: prev.modeTag === 'defrost-hold' ? prev.defrostReason : defrostReason,
       defrostStartedAt: prev.modeTag === 'defrost-hold' ? prev.defrostStartedAt : now
     };
     return prev.setpoint;
@@ -851,6 +888,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
 
   const inFastWarmup = sameTarget && prev.modeTag === 'fast-warmup';
   const warmupThreshold = inFastWarmup ? FAST_WARMUP_DELTA - FAST_WARMUP_HYSTERESIS : FAST_WARMUP_DELTA;
+  const maxStepupHz = CRUISE_MAX_STEPUP_HZ + coldSnapExcess * COLD_SNAP_HZ_PER_DEGREE;
   const overheatTemp = Math.min(COIL_OVERHEAT_MAX, Number((getCoilOverheatTemp(targetTemp) + coldSnapExcess * COLD_SNAP_COIL_DEG_PER_DEGREE).toFixed(2)));
 
   const resumingActive = !prev
@@ -863,6 +901,9 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   let nextSetpoint;
   let lastChange;
   let modeTag = 'cruise';
+  let holdReason = null;
+  let coilHoldReason = null;
+  let stepReason = null;
 
   if (targetMode === 'heat' && rawError >= warmupThreshold && allowFastWarmup) {
     // Blast at maxTemp only on cold starts / coast wake when room is >= 1.0°C below target (exit only below 0.8°C)
@@ -890,13 +931,21 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       const diff = desired - baseSetpoint;
       const holdWakeupDip = inCoastWakeup && diff < 0 && rawError > 0;
       const holdPreDefrostIdle = isIdle && !Number.isNaN(indoorCoilTemp) && indoorCoilTemp >= 35 && diff > 0;
-      const maxStepupHz = CRUISE_MAX_STEPUP_HZ + coldSnapExcess * COLD_SNAP_HZ_PER_DEGREE;
       const holdHighHz = targetMode === 'heat' && !Number.isNaN(hz) && hz >= maxStepupHz && diff > 0;
       const holdFrost = targetMode === 'heat' && !Number.isNaN(outdoorCoilTemp) && outdoorCoilTemp < OUTDOOR_COIL_FROST_HOLD_TEMP && rawError < COLD_SNAP_RAMP_START_ERROR && diff > 0;
       const holdExitUp = sameTarget && (prev.modeTag === 'defrost-hold' || prev.modeTag === 'coil-hold') && diff > 0;
       if (minSinceChange < RATE_LIMIT_MINUTES || Math.abs(diff) < step * CRUISE_DEADBAND_RATIO || holdWakeupDip || holdPreDefrostIdle || holdHighHz || holdFrost || holdExitUp) {
         nextSetpoint = baseSetpoint;
         lastChange = holdExitUp ? now : (resumingActive ? 0 : prev.lastChange);
+        if (Math.abs(diff) >= step * CRUISE_DEADBAND_RATIO) {
+          const activeHolds = [];
+          if (holdFrost) { activeHolds.push('frost'); }
+          if (holdHighHz) { activeHolds.push(`hz(${Math.round(maxStepupHz)})`); }
+          if (holdPreDefrostIdle) { activeHolds.push('preDefrostIdle'); }
+          if (holdWakeupDip) { activeHolds.push('coastWakeup'); }
+          if (holdExitUp) { activeHolds.push('exitCooldown'); }
+          holdReason = activeHolds.join('+') || null;
+        }
       } else {
         const delta = Math.max(-step, Math.min(step, diff));
         nextSetpoint = Number((Math.round((baseSetpoint + delta) / step) * step).toFixed(1));
@@ -917,21 +966,27 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
         : (prev?.modeTag === 'coil-hold' ? (rawInternal - rawRoom) >= ceilingOn - 2 : (rawInternal - rawRoom) >= ceilingOn));
 
     if (isSaturated) {
+      coilHoldReason = (prev?.modeTag === 'coil-hold' && isIdle)
+        ? 'idleHold'
+        : (!Number.isNaN(indoorCoilTemp) ? `indoorCoil>=${overheatTemp}°C` : `ceilingGap>=${ceilingOn}°C`);
       if (prev?.modeTag === 'fast-warmup') {
         const capped = Math.min(nextSetpoint, holdSetpoint, Math.max(minTemp, Number((Math.round(rawInternal / step) * step).toFixed(1))));
         nextSetpoint = capped;
         lastChange = capped !== holdSetpoint ? now : holdLastChange;
+        if (capped !== holdSetpoint) { stepReason = 'coilSaturated'; }
       } else if (nextSetpoint >= holdSetpoint) {
         const severeOverheat = !Number.isNaN(indoorCoilTemp) && !isIdle && indoorCoilTemp >= overheatTemp + COIL_STEPDOWN_DELTA;
         const minSinceHoldChange = resumingActive ? RATE_LIMIT_MINUTES : Math.max(0, (now - holdLastChange) / MINUTE_MS);
         if (severeOverheat && minSinceHoldChange >= RATE_LIMIT_MINUTES && holdSetpoint > minTemp) {
           nextSetpoint = Number((Math.max(minTemp, holdSetpoint - step)).toFixed(1));
           lastChange = now;
+          stepReason = `coilOverheat(${Number((overheatTemp + COIL_STEPDOWN_DELTA).toFixed(1))}°C)`;
         } else {
           nextSetpoint = holdSetpoint;
           lastChange = holdLastChange;
         }
       }
+      holdReason = null;
       modeTag = 'coil-hold';
     }
   }
@@ -945,14 +1000,23 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     targetTemp,
     targetMode,
     fan: sameTarget ? prev?.fan : undefined,
+    fanReason: sameTarget ? prev?.fanReason : null,
+    fanOverride: sameTarget ? Boolean(prev?.fanOverride) : false,
     blockTime,
     lastTick: now,
     lastChange,
     modeTag,
+    holdReason,
+    coilHoldReason,
+    stepReason,
+    coldSnapActive: coldSnapExcess > 0,
+    maxStepupHz,
+    overheatTemp,
     indoorCoilTemp: Number.isNaN(indoorCoilTemp) ? (indoorCoilFrozen ? undefined : prev?.indoorCoilTemp) : indoorCoilTemp,
     fanChangedAt: sameTarget ? prev?.fanChangedAt : 0,
     lastZeroHzAt: isIdle ? now : (sameTarget ? (prev?.lastZeroHzAt ?? 0) : 0),
     coastWokeAt: wakingFromCoast ? now : (sameTarget && modeTag !== 'coast' ? (prev?.coastWokeAt ?? 0) : 0),
+    defrostReason: null,
     defrostStartedAt: 0
   };
   return nextSetpoint;
@@ -976,7 +1040,9 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   const overrideMaxFan = targetMode === 'heat' && (demand >= MAX_FAN_OVERRIDE_ERROR || (alreadyOverMaxFan && demand >= MAX_FAN_OVERRIDE_ERROR - FAN_HYSTERESIS));
   const effectiveMaxFan = overrideMaxFan ? 'high' : maxFan;
   if (rs?.modeTag === 'defrost-hold' && prevFan) {
-    return clampFan(prevFan, effectiveMaxFan);
+    const clampedDefrostFan = clampFan(prevFan, effectiveMaxFan);
+    rs.fanOverride = Boolean(overrideMaxFan && (FAN_RANKS[clampedDefrostFan] ?? 0) > (FAN_RANKS[maxFan] ?? FAN_RANKS.high));
+    return clampedDefrostFan;
   }
 
   const base = getBaseSensorId(acConfig.entity_id);
@@ -1007,11 +1073,14 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   const ceilingGap = activeHeating && !Number.isNaN(rawInternal) ? rawInternal - rawRoom : 0;
 
   let fan;
+  let fanReason = null;
   if (isIdle) {
     fan = 'low';
+    fanReason = rs?.modeTag === 'coast' ? 'coast' : 'idle';
   } else if (compressorOff && demand > 0 && prevFan && prevFan !== 'low' && demand < FAST_WARMUP_DELTA) {
     // Hold active cruise fan during brief 0 Hz pauses while still below target (prevents high -> low -> high churn & startup indoor-coil spikes)
     fan = prevFan;
+    fanReason = 'pauseHold';
   } else {
     const highByDemand = demand >= FAST_WARMUP_DELTA || (prevFan === 'high' && demand >= FAST_WARMUP_DELTA - FAN_HYSTERESIS);
     const highByHz = !Number.isNaN(hz) && ((!inStartupSurge && hz >= highHzOn) || (prevFan === 'high' && hz >= highHzOff));
@@ -1023,10 +1092,13 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
 
     if (highByDemand || highByHz || highByCeiling || highByCoil) {
       fan = 'high';
+      fanReason = [highByCoil && 'coil', highByHz && 'hz', highByCeiling && 'ceiling', highByDemand && 'demand'].filter(Boolean).join('+');
     } else if (medByDemand || medByHz) {
       fan = 'medium';
+      fanReason = [medByHz && 'hz', medByDemand && 'demand'].filter(Boolean).join('+');
     } else {
       fan = 'low';
+      fanReason = 'lowLoad';
     }
   }
 
@@ -1034,15 +1106,23 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   const bypassHold = isIdle || rs?.modeTag === 'coast' || rs?.modeTag === 'fast-warmup';
   if (prevFan && fan !== prevFan && !bypassHold && rs?.fanChangedAt && (now - rs.fanChangedAt) < FAN_HOLD_MINUTES * MINUTE_MS) {
     fan = prevFan;
+    fanReason = 'hold';
   }
 
+  const unclampedFan = fan;
   fan = clampFan(fan, effectiveMaxFan);
+  if (fan !== unclampedFan) {
+    fanReason = `capped(${effectiveMaxFan})`;
+  }
+  const fanOverride = Boolean(overrideMaxFan && (FAN_RANKS[fan] ?? 0) > (FAN_RANKS[maxFan] ?? FAN_RANKS.high));
 
   if (rs) {
     if (fan !== prevFan) {
       rs.fanChangedAt = now;
     }
     rs.fan = fan;
+    rs.fanReason = fanOverride ? `${fanReason}+override` : fanReason;
+    rs.fanOverride = fanOverride;
   }
   return fan;
 }
@@ -1280,7 +1360,7 @@ function handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat) {
   const zoneCount = Number.isNaN(parsedZone) ? 0 : parsedZone;
   const isHome = Boolean(!state.config.zone || zoneUnknown || zoneCount > 0 || isGuest);
   if (isHeartbeat) {
-    log(`[HEARTBEAT] time=${timeStr} zone=${state.config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}${getOutdoorTempInfo()}`);
+    log(`[HEARTBEAT] time=${timeStr} zone=${state.config.zone || 'none'} rawState=${rawZone ?? 'missing'} count=${zoneCount} guest=${isGuest} isHome=${isHome}${getOutdoorTempInfo()}${getBackupHeaterInfo(now)}`);
   }
 
   // Clear away prompt and reset decision once someone is back home
@@ -1377,6 +1457,7 @@ function evaluateBackupHeater(ws, timeStr, now, isHome) {
     }
     if (!bs.coldSince) {
       bs.coldSince = now;
+      log(`[BACKUP] Cold timer started: ${worst.name} at ${worst.temp}°C (target ${worst.targetTemp}°C, gap ${worst.deficit.toFixed(2)}°C >= ${BACKUP_ON_DELTA}°C; will prompt in ${BACKUP_COLD_MINUTES}m)`);
     }
     if ((now - bs.coldSince) < BACKUP_COLD_MINUTES * MINUTE_MS) {
       return;
@@ -1501,6 +1582,8 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   const maxFan = target.max_fan || 'high';
   const prevRoomState = state.roomState[ac.entity_id];
   const prevMode = prevRoomState?.modeTag;
+  const prevColdSnap = Boolean(prevRoomState?.coldSnapActive);
+  const prevFanOverride = Boolean(prevRoomState?.fanOverride);
   const prevDefrostStartedAt = prevRoomState?.defrostStartedAt;
   const samePrevTarget = Boolean(prevRoomState && prevRoomState.targetTemp === targetTemp && prevRoomState.targetMode === target.mode);
   const currentTempAttr = Number.parseFloat(s.attributes.temperature);
@@ -1519,20 +1602,40 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   const hzInfo = Number.isNaN(hzVal) ? '' : ` hz=${hzVal}`;
   const indoorCoilInfo = Number.isNaN(indoorCoilTemp) ? '' : ` indoorCoil=${indoorCoilTemp}°C`;
   const outdoorCoilInfo = Number.isNaN(outdoorCoilTemp) ? '' : ` outdoorCoil=${outdoorCoilTemp}°C`;
+  const holdInfo = rs?.holdReason ? ` hold=${rs.holdReason}` : '';
+  const rampInfo = rs?.coldSnapActive ? ` ramp=${Math.round(rs.maxStepupHz)}Hz/${rs.overheatTemp}°C` : '';
+  const fanOverrideInfo = rs?.fanOverride ? ' fanOverride' : '';
   const energyInfo = getEnergyInfo(ac.entity_id, now);
   const actionInfo = s.attributes.hvac_action ? ` action=${s.attributes.hvac_action}` : '';
   const sensorInfo = (rs
-    ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}`
+    ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}${holdInfo}${rampInfo}${fanOverrideInfo}`
     : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + hzInfo + indoorCoilInfo + outdoorCoilInfo + actionInfo + energyInfo;
   if (target.mode === 'heat' && s.state === 'heat') {
-    recordCopTick(ac, s, rs, hzVal, indoorCoilTemp, now, targetTemp);
+    recordCopTick(ac, s, rs, hzVal, indoorCoilTemp, now, targetTemp, outdoorCoilTemp);
   }
 
   if (rs && prevMode && prevMode !== rs.modeTag) {
     const durationInfo = prevMode === 'defrost-hold' && prevDefrostStartedAt
       ? ` duration=${((now - prevDefrostStartedAt) / MINUTE_MS).toFixed(1)}m`
       : '';
-    log(`[STATE] ${ac.entity_id}: mode ${prevMode} -> ${rs.modeTag}${durationInfo} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
+    const triggerInfo = rs.modeTag === 'defrost-hold' && rs.defrostReason
+      ? ` trigger=${rs.defrostReason}`
+      : (rs.modeTag === 'coil-hold' && rs.coilHoldReason ? ` trigger=${rs.coilHoldReason}` : '');
+    log(`[STATE] ${ac.entity_id}: mode ${prevMode} -> ${rs.modeTag}${durationInfo}${triggerInfo} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
+  }
+  if (rs && samePrevTarget && prevColdSnap !== Boolean(rs.coldSnapActive)) {
+    const gap = (targetTemp - rs.rawRoom).toFixed(2);
+    const label = rs.coldSnapActive
+      ? `ON (gap=${gap}°C -> maxHz=${Math.round(rs.maxStepupHz)} coilLimit=${rs.overheatTemp}°C`
+      : `OFF (gap=${gap}°C -> normal ${CRUISE_MAX_STEPUP_HZ}Hz/${rs.overheatTemp}°C`;
+    log(`[STATE] ${ac.entity_id}: cold-snap ramp ${label}, ${sensorInfo}, block ${target.time})`);
+  }
+  if (rs && samePrevTarget && prevFanOverride !== Boolean(rs.fanOverride)) {
+    const gap = (targetTemp - rs.rawRoom).toFixed(2);
+    const label = rs.fanOverride
+      ? `ON (${maxFan} -> high, gap=${gap}°C`
+      : `OFF (restored max_fan=${maxFan}, gap=${gap}°C`;
+    log(`[STATE] ${ac.entity_id}: max_fan override ${label}, ${sensorInfo}, block ${target.time})`);
   }
 
   // Auto-clear any non-none preset (e.g. sleep/away/eco/boost) and Midea frost_protect switch
@@ -1604,13 +1707,15 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
 
   if (tempMismatch) {
     if (!isDuplicateCmd('climate', 'set_temperature', [ac.entity_id], { temperature: effectiveTemp })) {
-      log(`[DECISION] ${ac.entity_id}: temp ${currentTemp}°C -> ${effectiveTemp}°C (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
+      const stepInfo = rs?.stepReason ? ` reason=${rs.stepReason}` : '';
+      log(`[DECISION] ${ac.entity_id}: temp ${currentTemp}°C -> ${effectiveTemp}°C${stepInfo} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
     }
     actions.temp.push({ entity_id: ac.entity_id, temp: effectiveTemp });
   }
   if (fanMismatch) {
     if (!state.pendingFanTimers[ac.entity_id] && !isDuplicateCmd('climate', 'set_fan_mode', [ac.entity_id], { fan_mode: effectiveFan })) {
-      log(`[DECISION] ${ac.entity_id}: fan ${s.attributes.fan_mode} -> ${effectiveFan} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
+      const fanReasonInfo = rs?.fanReason ? ` reason=${rs.fanReason}` : '';
+      log(`[DECISION] ${ac.entity_id}: fan ${s.attributes.fan_mode} -> ${effectiveFan}${fanReasonInfo} (sched=${target.temp}°C, ${sensorInfo}, block ${target.time})`);
     }
     actions.fan.push({ entity_id: ac.entity_id, fan: effectiveFan });
   }

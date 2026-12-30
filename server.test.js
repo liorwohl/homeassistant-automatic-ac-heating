@@ -501,6 +501,7 @@ describe('getEffectiveTemp', () => {
     state.states[OUTDOOR_COIL_SENSOR_ID] = { state: '0.5' };
     assert.equal(getEffectiveTemp(ac, 18.5, 'heat', '08:30'), 25.5);
     assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+    assert.equal(state.roomState[AC_ID].holdReason, 'frost');
 
     // Room cools to >= 1.2°C below target (17.3°C vs 18.5°C) while outdoor coil is still cold (-0.5°C) -> releases hold and steps up to 26°C
     state.states[SENSOR_ID].state = '17.3';
@@ -538,8 +539,11 @@ describe('getEffectiveTemp', () => {
     state.states[SENSOR_ID].state = '16.5';
     state.states[HZ_ID] = { state: '61' };
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), 26);
+    assert.equal(state.roomState[AC_ID].coldSnapActive, true);
+    assert.equal(state.roomState[AC_ID].holdReason, 'hz(61)');
     state.states[HZ_ID] = { state: '60' };
     assert.equal(getEffectiveTemp(ac, 18, 'heat', '08:30'), 26.5);
+    assert.equal(state.roomState[AC_ID].holdReason, null);
 
     // At 2.2°C below target (15.8°C vs 18°C): coil-hold ceiling slides to 46 + 1.0*4 = 50°C (cruises at 49.5°C, holds at 50°C)
     state.roomState[AC_ID].lastTick = Date.now() - 10 * 60000;
@@ -1144,6 +1148,8 @@ describe('getEffectiveFan', () => {
     state.roomState[AC_ID].rawRoom = 15.5;
     state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
     assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'medium'), 'high');
+    assert.equal(state.roomState[AC_ID].fanOverride, true);
+    assert.match(state.roomState[AC_ID].fanReason, /override/);
 
     // Warms slightly to 2.35°C below target (15.65°C >= 2.3°C hysteresis) -> holds high (including through defrost-hold)
     state.states[SENSOR_ID].state = '15.65';
@@ -1220,11 +1226,14 @@ describe('recordCopTick', () => {
     recordCopTick(ac, s, rsCruise, 37, 41, t0, 18);
     assert.equal(state.copStats[AC_ID].cycles, 0);
 
-    // +3m heating at 56 Hz, indoorCoil=44°C
-    recordCopTick(ac, s, rsCruise, 56, 44, t0 + 3 * 60000, 18);
+    // +3m heating at 56 Hz, indoorCoil=44°C, outdoorCoil=-1.5°C with frost hold and cold-snap ramp
+    recordCopTick(ac, s, { ...rsCruise, holdReason: 'frost', coldSnapActive: true }, 56, 44, t0 + 3 * 60000, 18, -1.5);
     assert.equal(state.copStats[AC_ID].hzMax, 56);
     assert.equal(state.copStats[AC_ID].indoorCoilMax, 44);
+    assert.equal(state.copStats[AC_ID].outdoorCoilMin, -1.5);
     assert.equal(state.copStats[AC_ID].highHzMs, 3 * 60000);
+    assert.equal(state.copStats[AC_ID].frostHoldMs, 3 * 60000);
+    assert.equal(state.copStats[AC_ID].rampMs, 3 * 60000);
 
     // +2m Midea cuts out in cruise (heating -> idle) -> increments cycles to 1
     s.attributes.hvac_action = 'idle';
