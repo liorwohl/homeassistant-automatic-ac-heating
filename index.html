@@ -297,7 +297,7 @@
 
         constructor() {
           super();
-          this.config = { acs: [], windows: [], master: '', guest: '', zone: '', outdoor_temp: '', schedule: [] };
+          this.config = { acs: [], windows: [], master: '', guest: '', zone: '', outdoor_temp: '', backup_heater: '', schedule: [] };
           this.entities = [];
           this.logs = [];
         }
@@ -501,6 +501,11 @@
           const tempSensors = this.entities.filter(e => e.entity_id.startsWith('sensor.') && e.attributes?.device_class === 'temperature');
           const outdoorEntities = this.entities.filter(e => e.entity_id.startsWith('weather.') || (e.entity_id.startsWith('sensor.') && e.attributes?.device_class === 'temperature'));
           const selectedAcs = this.config.acs.filter(ac => ac.entity_id);
+          const selectedAcIds = new Set(selectedAcs.map(ac => ac.entity_id));
+          const backupHeaterEntities = [
+            ...climates.filter(e => !selectedAcIds.has(e.entity_id)),
+            ...this.entities.filter(e => e.entity_id.startsWith('switch.'))
+          ];
           const timelineRows = this.getTimelineRows(selectedAcs, climates);
           const isMobile = window.matchMedia('(pointer: coarse)').matches;
           const multiKey = /Mac/i.test(navigator.userAgent) ? '⌘ Cmd' : 'Ctrl';
@@ -670,12 +675,25 @@
               </div>
 
               <div class="form-group">
-                <label for="outdoorTemp">Outdoor Temperature (for logs)</label>
-                <p class="hint">Outdoor Temperature — Stops heating earlier when it's warming up outside, and logs outdoor temperature for efficiency tracking.</p>
+                <label for="outdoorTemp">Outdoor Temperature Sensor</label>
+                <p class="hint">Outdoor Temperature Sensor — Stops heating earlier when it's warming up outside, and logs outdoor temperature for efficiency tracking.</p>
                 <select id="outdoorTemp" .value="${this.config.outdoor_temp || ''}" @change="${e => this.handleSelect(e, 'outdoor_temp')}">
                   <option value="">-- None --</option>
                   ${outdoorEntities.map(e => html`
                     <option value="${e.entity_id}" ?selected="${e.entity_id === this.config.outdoor_temp}">
+                      ${e.attributes.friendly_name || e.entity_id}
+                    </option>
+                  `)}
+                </select>
+              </div>
+
+              <div class="form-group">
+                <label for="backupHeater">Backup Heater</label>
+                <p class="hint">Less efficient heater (e.g. gas thermostat, extra AC, or smart plug) to use when the ACs can't keep up. Asks via notification before turning it on or off.</p>
+                <select id="backupHeater" .value="${this.config.backup_heater || ''}" @change="${e => this.handleSelect(e, 'backup_heater')}">
+                  <option value="">-- None --</option>
+                  ${backupHeaterEntities.map(e => html`
+                    <option value="${e.entity_id}" ?selected="${e.entity_id === this.config.backup_heater}">
                       ${e.attributes.friendly_name || e.entity_id}
                     </option>
                   `)}

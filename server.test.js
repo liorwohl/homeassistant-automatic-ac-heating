@@ -34,6 +34,7 @@ function resetState() {
   state.windowOpenSince = {};
   state.awayDecision = null;
   state.lastAwayPromptAt = 0;
+  state.backupState = { coldSince: 0, promptType: null, promptAt: 0, promptTemp: null, declined: false };
   state.config = {
     acs: [{ entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 3 }],
     windows: [WINDOW_ID],
@@ -41,6 +42,7 @@ function resetState() {
     guest: '',
     zone: 'zone.home',
     outdoor_temp: '',
+    backup_heater: '',
     schedule: [{ time: '05:00', ac: 'all', temp: 17, mode: 'heat', fan: 'auto' }]
   };
   state.states = {
@@ -1957,5 +1959,154 @@ describe('evaluateLogic', () => {
     evaluateLogic(fakeWs);
     assert.equal(sent.length, 0);
     assert.equal(state.roomState[AC_ID].modeTag, 'coast');
+  });
+
+  it('prompts to turn on backup heater after 20m <= target-1.8°C, handles No/ignore re-asks, and turns on climate or switch backup heater', () => {
+    const BACKUP_CLIMATE = 'climate.moes_thermostat';
+    const BACKUP_PLUG = 'switch.space_heater_plug';
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 18, mode: 'heat', fan: 'auto' }];
+    state.config.backup_heater = BACKUP_CLIMATE;
+    state.states[BACKUP_CLIMATE] = { state: 'off', attributes: { friendly_name: 'Gas Radiators', temperature: 16, min_temp: 10, max_temp: 30 } };
+    state.states[SENSOR_ID].state = '16.2'; // 1.8°C below 18°C target
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+    const getPrompts = () => sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_backup_prompt' && m.service_data?.message !== 'clear_notification');
+
+    // First detection: starts 20m timer, does NOT prompt yet
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 0);
+    assert.ok(state.backupState.coldSince > 0);
+
+    // 20 minutes later still <= 16.2°C -> sends Yes/No prompt naming the backup heater
+    state.backupState.coldSince = Date.now() - 20 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 1);
+    assert.match(getPrompts()[0].service_data.title, /ACs can't keep up/);
+    assert.match(getPrompts()[0].service_data.message, /Turn ON Gas Radiators\?/);
+    assert.deepEqual(getPrompts()[0].service_data.data.actions, [
+      { action: 'AC_BACKUP_ON', title: 'Yes, turn ON' },
+      { action: 'AC_BACKUP_NO_ON', title: 'No' }
+    ]);
+
+    // Ignored (no response): stays silent at 30m, re-asks after 60m
+    state.backupState.promptAt = Date.now() - 30 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 1);
+
+    state.backupState.promptAt = Date.now() - 60 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 2);
+
+    // User taps "No" -> clears notification and does NOT re-ask on timeout alone while temp stays flat
+    handleNotificationAction(fakeWs, 'AC_BACKUP_NO_ON');
+    assert.equal(state.backupState.declined, true);
+    state.backupState.promptAt = Date.now() - 120 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 2);
+
+    // Drops another 0.5°C colder (16.2 -> 15.7°C) -> re-asks even after "No"
+    state.states[SENSOR_ID].state = '15.7';
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 3);
+
+    // User taps "Yes, turn ON" on climate.* with low setpoint (16°C < 19°C) -> calls set_temperature with hvac_mode=heat
+    sent.length = 0;
+    state.lastCmds = {};
+    handleNotificationAction(fakeWs, 'AC_BACKUP_ON');
+    const setTemp = sent.find(m => m.domain === 'climate' && m.service === 'set_temperature' && m.target?.entity_id?.includes(BACKUP_CLIMATE));
+    assert.ok(setTemp);
+    assert.deepEqual(setTemp.service_data, { temperature: 19, hvac_mode: 'heat' });
+
+    // Climate.* already >= 19°C -> calls set_hvac_mode only
+    sent.length = 0;
+    state.lastCmds = {};
+    state.states[BACKUP_CLIMATE].attributes.temperature = 21;
+    handleNotificationAction(fakeWs, 'AC_BACKUP_ON');
+    const setMode = sent.find(m => m.domain === 'climate' && m.service === 'set_hvac_mode' && m.target?.entity_id?.includes(BACKUP_CLIMATE));
+    assert.ok(setMode);
+    assert.deepEqual(setMode.service_data, { hvac_mode: 'heat' });
+
+    // Switch.* smart plug backup heater -> calls switch.turn_on
+    sent.length = 0;
+    state.lastCmds = {};
+    state.config.backup_heater = BACKUP_PLUG;
+    state.states[BACKUP_PLUG] = { state: 'off', attributes: { friendly_name: 'Space Heater' } };
+    handleNotificationAction(fakeWs, 'AC_BACKUP_ON');
+    const plugOn = sent.find(m => m.domain === 'switch' && m.service === 'turn_on' && m.target?.entity_id?.includes(BACKUP_PLUG));
+    assert.ok(plugOn);
+  });
+
+  it('prompts to turn off backup heater when rooms reach >= target-0.2°C or when leaving home, with clean No/ignore re-ask rules', () => {
+    const BACKUP_CLIMATE = 'climate.moes_thermostat';
+    state.config.schedule = [{ time: '00:00', ac: 'all', temp: 18, mode: 'heat', fan: 'auto' }];
+    state.config.backup_heater = BACKUP_CLIMATE;
+    state.states[BACKUP_CLIMATE] = { state: 'heat', attributes: { friendly_name: 'Gas Radiators', temperature: 20 } };
+    state.states[SENSOR_ID].state = '17.4'; // still below 17.8°C recovery
+
+    const sent = [];
+    const fakeWs = { readyState: 1, send: msg => sent.push(JSON.parse(msg)) };
+    const getPrompts = () => sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_backup_prompt' && m.service_data?.message !== 'clear_notification');
+    const getClears = () => sent.filter(m => m.domain === 'notify' && m.service_data?.data?.tag === 'ac_backup_prompt' && m.service_data?.message === 'clear_notification');
+
+    // Room still warming (17.4°C < 17.8°C) -> no prompt
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 0);
+
+    // Room reaches 17.8°C (>= target - 0.2°C) -> prompts to turn OFF backup heater
+    state.states[SENSOR_ID].state = '17.8';
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 1);
+    assert.match(getPrompts()[0].service_data.title, /Rooms warmed up — Gas Radiators is ON/);
+
+    // Ignored: re-asks after 30 minutes
+    state.backupState.promptAt = Date.now() - 30 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 2);
+
+    // User taps "No, keep ON" -> stays silent on timeout and +0.5°C, re-asks at +1.0°C warmer (18.8°C)
+    handleNotificationAction(fakeWs, 'AC_BACKUP_NO_OFF');
+    state.backupState.promptAt = Date.now() - 60 * 60000;
+    state.states[SENSOR_ID].state = '18.3';
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 2);
+
+    state.states[SENSOR_ID].state = '18.8';
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 3);
+
+    // Everyone leaves the house (even with awayDecision='off') -> immediately prompts away OFF question
+    state.awayDecision = 'off';
+    state.states['zone.home'].state = '0';
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(getPrompts().length, 4);
+    assert.match(getPrompts()[3].service_data.title, /Left the house — Gas Radiators is ON/);
+
+    // User taps "Yes, turn OFF" -> calls climate.turn_off on backup heater
+    sent.length = 0;
+    state.lastCmds = {};
+    handleNotificationAction(fakeWs, 'AC_BACKUP_OFF');
+    const turnOff = sent.find(m => m.domain === 'climate' && m.service === 'turn_off' && m.target?.entity_id?.includes(BACKUP_CLIMATE));
+    assert.ok(turnOff);
+
+    // When HA confirms backup heater is off -> state resets cleanly; auto-clears stale prompt if turned off manually
+    state.states[BACKUP_CLIMATE].state = 'off';
+    state.states['zone.home'].state = '1';
+    state.backupState = { coldSince: 0, promptType: 'off_warm', promptAt: Date.now(), promptTemp: 18, declined: false };
+    sent.length = 0;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(state.backupState.promptType, null);
+    assert.equal(getClears().length, 1);
   });
 });

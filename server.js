@@ -31,6 +31,12 @@ const HEARTBEAT_MINUTES = 15;                     // How often to print a full s
 const OFFLINE_DEBOUNCE_MINUTES = 5;               // Wait this long before alerting that an AC is offline
 const WINDOW_DEBOUNCE_MINUTES = 3;                // Window must stay open this long before turning off ACs
 const AWAY_PROMPT_TAG = 'ac_away_prompt';         // Notification ID so the prompt can be replaced/cleared cleanly
+const BACKUP_PROMPT_TAG = 'ac_backup_prompt';     // Notification ID for backup heater ON/OFF prompts
+const BACKUP_ON_DELTA = 1.8;                      // Room °C below target to consider ACs unable to keep up (e.g. 18°C -> 16.2°C)
+const BACKUP_OFF_DELTA = 0.2;                     // Room °C below target to consider rooms recovered (e.g. 18°C -> 17.8°C)
+const BACKUP_COLD_MINUTES = 20;                   // Minutes a room must stay <= target - 1.8°C before asking to turn on backup heater
+const BACKUP_REASK_MINUTES = 60;                  // Re-ask ignored ON / away-OFF prompt after 60m (warm-OFF uses 30m)
+const BACKUP_REASK_STEP = 0.5;                    // Re-ask early if room gets 0.5°C colder (ON) or climbs 0.5°C / 1.0°C warmer (OFF)
 const CMD_DEDUP_MS = 10000;                       // Ignore identical service calls within this window (prevents double-fires)
 
 // Temperature control thresholds (°C)
@@ -82,7 +88,7 @@ const HEALTH_SEVERITY = {
 
 // Shared state used by the automation and unit tests
 export const state = {
-  config: { acs: [], windows: [], master: '', guest: '', zone: 'zone.home', outdoor_temp: '', schedule: [] },
+  config: { acs: [], windows: [], master: '', guest: '', zone: 'zone.home', outdoor_temp: '', backup_heater: '', schedule: [] },
   states: {},
   roomState: {},
   energyState: {},
@@ -96,7 +102,8 @@ export const state = {
   healthAlerts: {},           // Unified data-health tracker (checks 1-7): { [key]: { val, since, lastNotifiedAt, tag, entityId } }
   windowOpenSince: {},
   awayDecision: null, // null (unanswered), 'off', or 'keep'
-  lastAwayPromptAt: 0
+  lastAwayPromptAt: 0,
+  backupState: { coldSince: 0, promptType: null, promptAt: 0, promptTemp: null, declined: false }
 };
 
 // WebSocket, timer, and entity-tracking variables
@@ -118,6 +125,7 @@ function rebuildRelevantEntities() {
     state.config.master,
     state.config.guest,
     state.config.zone,
+    state.config.backup_heater,
     ...state.config.acs.map(ac => ac.entity_id),
     ...state.config.acs.map(ac => ac.temp_sensor),
     ...state.config.windows
@@ -416,7 +424,85 @@ function clearAwayPrompt(ws) {
   });
 }
 
-// Handle button taps from Companion App notifications (away prompt + health alert actions)
+// Return true if the configured backup heater entity is currently on
+function isBackupHeaterOn(entityState) {
+  return Boolean(entityState && !['off', 'unavailable', 'unknown'].includes(entityState.state));
+}
+
+// Turn the configured backup heater on or off (supports climate.* thermostats/ACs and switch.* smart plugs)
+function setBackupHeater(ws, turnOn) {
+  const entityId = state.config.backup_heater;
+  if (!entityId) {
+    return;
+  }
+  const domain = entityId.split('.')[0];
+  if (!turnOn) {
+    callService(ws, domain, 'turn_off', [entityId]);
+    return;
+  }
+  if (domain === 'climate') {
+    const timeStr = getLocalTimeStr();
+    const heatTargets = state.config.acs
+      .map(ac => getTargetBlock(ac.entity_id, timeStr))
+      .filter(b => b?.mode === 'heat')
+      .map(b => Number.parseFloat(b.temp))
+      .filter(t => !Number.isNaN(t));
+    const desiredTemp = (heatTargets.length ? Math.max(...heatTargets) : 18) + 1;
+    const attrs = state.states[entityId]?.attributes;
+    const curTemp = Number.parseFloat(attrs?.temperature);
+    if (Number.isNaN(curTemp) || curTemp < desiredTemp) {
+      const { minTemp, maxTemp } = getAcTempBounds(attrs);
+      const targetTemp = Math.min(maxTemp, Math.max(minTemp, desiredTemp));
+      callService(ws, 'climate', 'set_temperature', [entityId], { temperature: targetTemp, hvac_mode: 'heat' });
+    } else {
+      callService(ws, 'climate', 'set_hvac_mode', [entityId], { hvac_mode: 'heat' });
+    }
+    return;
+  }
+  callService(ws, domain, 'turn_on', [entityId]);
+}
+
+// Dismiss backup heater prompt and reset prompt tracking
+function clearBackupPrompt(ws, resetCold = false) {
+  const bs = state.backupState;
+  if (bs.promptType && !bs.declined) {
+    callService(ws, 'notify', 'notify', null, {
+      message: 'clear_notification',
+      data: { tag: BACKUP_PROMPT_TAG }
+    });
+  }
+  if (resetCold) {
+    bs.coldSince = 0;
+  }
+  bs.promptType = null;
+  bs.promptAt = 0;
+  bs.promptTemp = null;
+  bs.declined = false;
+}
+
+// Send an actionable Yes/No notification for the backup heater
+function sendBackupPrompt(ws, title, message, yesAction, yesTitle, noAction, noTitle) {
+  log(`[BACKUP] ${title}: ${message}`);
+  callService(ws, 'notify', 'notify', null, {
+    title,
+    message,
+    data: {
+      tag: BACKUP_PROMPT_TAG,
+      channel: 'ac_backup',
+      importance: 'default',
+      persistent: true,
+      sticky: true,
+      color: '#ff9800',
+      notification_icon: 'mdi:radiator',
+      actions: [
+        { action: yesAction, title: yesTitle },
+        { action: noAction, title: noTitle }
+      ]
+    }
+  });
+}
+
+// Handle button taps from Companion App notifications (away, backup heater, and health alert actions)
 export function handleNotificationAction(ws, action) {
   if (action === 'AC_AWAY_OFF') {
     log('[AWAY] User chose AC_AWAY_OFF -> turning off ACs');
@@ -431,6 +517,24 @@ export function handleNotificationAction(ws, action) {
     state.lastAwayPromptAt = 0;
     saveAwayState();
     clearAwayPrompt(ws);
+  } else if (action === 'AC_BACKUP_ON') {
+    log('[BACKUP] User chose AC_BACKUP_ON -> turning on backup heater');
+    callService(ws, 'notify', 'notify', null, { message: 'clear_notification', data: { tag: BACKUP_PROMPT_TAG } });
+    state.backupState.coldSince = 0;
+    state.backupState.declined = true;
+    state.backupState.promptAt = Date.now();
+    setBackupHeater(ws, true);
+  } else if (action === 'AC_BACKUP_OFF') {
+    log('[BACKUP] User chose AC_BACKUP_OFF -> turning off backup heater');
+    callService(ws, 'notify', 'notify', null, { message: 'clear_notification', data: { tag: BACKUP_PROMPT_TAG } });
+    state.backupState.declined = true;
+    state.backupState.promptAt = Date.now();
+    setBackupHeater(ws, false);
+  } else if (action === 'AC_BACKUP_NO_ON' || action === 'AC_BACKUP_NO_OFF') {
+    log(`[BACKUP] User chose ${action}`);
+    callService(ws, 'notify', 'notify', null, { message: 'clear_notification', data: { tag: BACKUP_PROMPT_TAG } });
+    state.backupState.declined = true;
+    state.backupState.promptAt = Date.now();
   } else if (action?.startsWith('AC_HEALTH_RELOAD:')) {
     const entityId = action.slice('AC_HEALTH_RELOAD:'.length);
     log(`[HEALTH] Reloading integration for ${entityId}`);
@@ -1203,21 +1307,21 @@ function handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat) {
   if (openWindows.length > 0) {
     const reason = `Open window(s): ${openWindows.map(w => state.states[w].attributes.friendly_name || w).join(', ')}`;
     shutdownActiveAcs(ws, reason, timeStr, isHeartbeat);
-    return true;
+    return { shutdown: true, isHome, openWindow: true };
   }
 
   if (isHome) {
-    return false;
+    return { shutdown: false, isHome: true, openWindow: false };
   }
 
   // House is empty: act on user's decision, or prompt once while keeping AC on by default
   if (state.awayDecision === 'off') {
     shutdownActiveAcs(ws, `House is empty (zone=${zoneCount}, guest=${isGuest})`, timeStr, isHeartbeat);
-    return true;
+    return { shutdown: true, isHome: false, openWindow: false };
   }
 
   if (state.awayDecision === 'keep') {
-    return false;
+    return { shutdown: false, isHome: false, openWindow: false };
   }
 
   const activeAcs = getActiveAcs();
@@ -1228,7 +1332,128 @@ function handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat) {
     sendAwayPrompt(ws, timeStr);
   }
 
-  return false;
+  return { shutdown: false, isHome: false, openWindow: false };
+}
+
+// Suggest turning the backup heater ON when rooms stay <= target - 1.8°C for 20m, or OFF when recovered (>= target - 0.2°C) or away
+function evaluateBackupHeater(ws, timeStr, now, isHome) {
+  const entityId = state.config.backup_heater;
+  if (!entityId) {
+    return;
+  }
+  const backupEntity = state.states[entityId];
+  if (!backupEntity || ['unavailable', 'unknown'].includes(backupEntity.state)) {
+    return;
+  }
+
+  const isOn = isBackupHeaterOn(backupEntity);
+  const name = backupEntity.attributes?.friendly_name || entityId;
+  const bs = state.backupState;
+
+  const heatingRooms = [];
+  for (const ac of state.config.acs) {
+    const target = getTargetBlock(ac.entity_id, timeStr);
+    if (!target || target.mode !== 'heat' || !ac.temp_sensor || getSensorError(ac.temp_sensor)) {
+      continue;
+    }
+    const temp = Number.parseFloat(state.states[ac.temp_sensor]?.state);
+    const targetTemp = Number.parseFloat(target.temp);
+    if (!Number.isNaN(temp) && !Number.isNaN(targetTemp)) {
+      const acName = state.states[ac.entity_id]?.attributes?.friendly_name || ac.entity_id;
+      heatingRooms.push({ name: acName, temp, targetTemp, deficit: Number((targetTemp - temp).toFixed(4)) });
+    }
+  }
+
+  // Backup heater is OFF: ask to turn ON if any heating room stays <= target - 1.8°C for 20m while home
+  if (!isOn) {
+    if (!isHome || !heatingRooms.length) {
+      clearBackupPrompt(ws, true);
+      return;
+    }
+    const worst = heatingRooms.reduce((a, b) => (b.deficit > a.deficit ? b : a));
+    if (worst.deficit < BACKUP_ON_DELTA) {
+      clearBackupPrompt(ws, true);
+      return;
+    }
+    if (!bs.coldSince) {
+      bs.coldSince = now;
+    }
+    if ((now - bs.coldSince) < BACKUP_COLD_MINUTES * MINUTE_MS) {
+      return;
+    }
+    const isNew = bs.promptType !== 'on';
+    const gotColder = bs.promptTemp !== null && worst.temp <= Number((bs.promptTemp - BACKUP_REASK_STEP).toFixed(4));
+    const timedOut = !bs.declined && (now - bs.promptAt) >= BACKUP_REASK_MINUTES * MINUTE_MS;
+    if (isNew || gotColder || timedOut) {
+      bs.promptType = 'on';
+      bs.promptAt = now;
+      bs.promptTemp = worst.temp;
+      bs.declined = false;
+      const mins = Math.round((now - bs.coldSince) / MINUTE_MS);
+      sendBackupPrompt(
+        ws,
+        `🥶 ACs can't keep up (${timeStr})`,
+        `${worst.name} is ${worst.temp}°C (target ${worst.targetTemp}°C) for ${mins}m. Turn ON ${name}?`,
+        'AC_BACKUP_ON',
+        'Yes, turn ON',
+        'AC_BACKUP_NO_ON',
+        'No'
+      );
+    }
+    return;
+  }
+
+  // Backup heater is ON: clear cold timer and ask to turn OFF when everyone leaves or all heating rooms recover
+  bs.coldSince = 0;
+
+  if (!isHome) {
+    const isNew = bs.promptType !== 'off_away';
+    const timedOut = !bs.declined && (now - bs.promptAt) >= BACKUP_REASK_MINUTES * MINUTE_MS;
+    if (isNew || timedOut) {
+      bs.promptType = 'off_away';
+      bs.promptAt = now;
+      bs.promptTemp = null;
+      bs.declined = false;
+      sendBackupPrompt(
+        ws,
+        `🏠 Left the house — ${name} is ON (${timeStr})`,
+        `Everyone left the house. Turn OFF ${name}?`,
+        'AC_BACKUP_OFF',
+        'Yes, turn OFF',
+        'AC_BACKUP_NO_OFF',
+        'No, keep ON'
+      );
+    }
+    return;
+  }
+
+  const allRecovered = heatingRooms.length > 0 && heatingRooms.every(r => r.deficit <= BACKUP_OFF_DELTA);
+  if (!allRecovered) {
+    clearBackupPrompt(ws);
+    return;
+  }
+
+  const minTemp = Math.min(...heatingRooms.map(r => r.temp));
+  const warmStep = bs.declined ? BACKUP_REASK_STEP * 2 : BACKUP_REASK_STEP;
+  const isNew = bs.promptType !== 'off_warm';
+  const gotWarmer = bs.promptTemp !== null && minTemp >= Number((bs.promptTemp + warmStep).toFixed(4));
+  const timedOut = !bs.declined && (now - bs.promptAt) >= (BACKUP_REASK_MINUTES / 2) * MINUTE_MS;
+  if (isNew || gotWarmer || timedOut) {
+    bs.promptType = 'off_warm';
+    bs.promptAt = now;
+    bs.promptTemp = minTemp;
+    bs.declined = false;
+    const summary = heatingRooms.map(r => `${r.name} ${r.temp}°C`).join(', ');
+    sendBackupPrompt(
+      ws,
+      `🔥 Rooms warmed up — ${name} is ON (${timeStr})`,
+      `${summary}. Turn OFF ${name}?`,
+      'AC_BACKUP_OFF',
+      'Yes, turn OFF',
+      'AC_BACKUP_NO_OFF',
+      'No, keep ON'
+    );
+  }
 }
 
 // Evaluate one AC against its schedule block and queue any required commands into actions
@@ -1556,7 +1781,13 @@ export function evaluateLogic(ws) {
   const now = Date.now();
   const isHeartbeat = (now - lastHeartbeatAt) >= HEARTBEAT_MINUTES * MINUTE_MS;
 
-  if (handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat)) {
+  const shutdownStatus = handleShutdownIfNeeded(ws, timeStr, now, isHeartbeat);
+  if (shutdownStatus.openWindow) {
+    clearBackupPrompt(ws, true);
+  } else {
+    evaluateBackupHeater(ws, timeStr, now, shutdownStatus.isHome);
+  }
+  if (shutdownStatus.shutdown) {
     if (isHeartbeat) {
       lastHeartbeatAt = now;
     }
@@ -1712,6 +1943,7 @@ app.post('/api/config', (req, res) => {
   state.outdoorTrend = null;
   state.presetNotified.clear();
   state.healthAlerts = {};
+  state.backupState = { coldSince: 0, promptType: null, promptAt: 0, promptTemp: null, declined: false };
   lastHeartbeatAt = 0;
   rebuildRelevantEntities();
   fs.writeFileSync(DATA_FILE, JSON.stringify(state.config, null, 2));
