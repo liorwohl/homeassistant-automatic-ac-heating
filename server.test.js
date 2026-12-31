@@ -1062,6 +1062,19 @@ describe('getEffectiveFan', () => {
 
     state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
     assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat', true, 'low'), 'low');
+
+    // Hz-triggered high with normal 5.5°C gap (<8°C) must NOT latch on ceiling-pool hysteresis once Hz drops to 26 Hz
+    state.roomState = {};
+    state.states[SENSOR_ID].state = '17.8';
+    state.states[AC_ID].attributes.current_temperature = 23.3;
+    state.states[HZ_ID] = { state: '45' };
+    getEffectiveTemp(ac, 18, 'heat', '07:10');
+    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'high'), 'high');
+    assert.equal(state.roomState[AC_ID].ceilingHighActive, false);
+
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
+    state.states[HZ_ID] = { state: '26' };
+    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat', true, 'high'), 'medium');
   });
 
   it('supports per-AC UI overrides and ignores missing hz/indoor-coil sensors', () => {
@@ -1132,6 +1145,36 @@ describe('getEffectiveFan', () => {
     state.roomState[AC_ID].lastZeroHzAt = Date.now() - 3 * 60000;
     state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
     assert.equal(getEffectiveFan(ac, 'auto', 18.5, 'heat'), 'high');
+
+    // Post-defrost 0 Hz pause updates lastZeroHzAt during defrost-hold so a 57 Hz exit spike within 2m stays on medium
+    state.roomState = {};
+    state.states[SENSOR_ID].state = '17.8';
+    state.states[AC_ID].attributes.current_temperature = 23;
+    state.states[AC_ID].attributes.hvac_action = 'heating';
+    state.states[HZ_ID] = { state: '26' };
+    state.states[INDOOR_COIL_SENSOR_ID] = { state: '35' };
+    getEffectiveTemp(ac, 18, 'heat', '07:10');
+    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat'), 'medium');
+
+    // Enters defrost-hold and hits 0 Hz / idle mid-defrost
+    state.roomState[AC_ID].lastZeroHzAt = 0;
+    state.states[INDOOR_COIL_SENSOR_ID] = { state: '4' };
+    state.states[HZ_ID] = { state: '0' };
+    state.states[AC_ID].attributes.hvac_action = 'idle';
+    getEffectiveTemp(ac, 18, 'heat', '07:10');
+    assert.equal(state.roomState[AC_ID].modeTag, 'defrost-hold');
+    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat'), 'medium');
+    assert.ok(state.roomState[AC_ID].lastZeroHzAt > 0);
+
+    // Exits defrost-hold 1 minute later with brief 57 Hz spike -> stays on medium (startup-surge guard active)
+    state.roomState[AC_ID].lastZeroHzAt = Date.now() - 60000;
+    state.roomState[AC_ID].fanChangedAt = Date.now() - 6 * 60000;
+    state.states[INDOOR_COIL_SENSOR_ID] = { state: '38' };
+    state.states[AC_ID].attributes.hvac_action = 'heating';
+    state.states[HZ_ID] = { state: '57' };
+    getEffectiveTemp(ac, 18, 'heat', '07:10');
+    assert.equal(state.roomState[AC_ID].modeTag, 'cruise');
+    assert.equal(getEffectiveFan(ac, 'auto', 18, 'heat'), 'medium');
   });
 
   it('overrides maxFan cap to high in heat mode when room drops >=2.5°C below target (with 0.2°C hysteresis)', () => {
@@ -1865,6 +1908,17 @@ describe('evaluateLogic', () => {
     assert.match(alertsFor('outdoor_temp')[0].service_data.title, /\[LOW\] Outdoor temp offline/);
     assert.equal(alertsFor('outdoor_temp')[0].service_data.data.channel, 'ac_health_low');
 
+    // LOW alerts repeat every 60m (stays silent at 45m, repeats at 60m)
+    state.healthAlerts.outdoor_temp.lastNotifiedAt = Date.now() - 45 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(alertsFor('outdoor_temp').length, 1);
+
+    state.healthAlerts.outdoor_temp.lastNotifiedAt = Date.now() - 60 * 60000;
+    state.lastCmds = {};
+    evaluateLogic(fakeWs);
+    assert.equal(alertsFor('outdoor_temp').length, 2);
+
     // 20 minutes later: indoor coil stuck cold (HIGH) and kWh frozen while heating (LOW) both alert; getEffectiveTemp ignores frozen indoor coil (exits defrost-hold into cruise)
     state.healthAlerts[`indoor_coil:${AC_ID}`].since = Date.now() - 20 * 60000;
     state.healthAlerts[`kwh:${AC_ID}`].since = Date.now() - 20 * 60000;
@@ -1878,10 +1932,10 @@ describe('evaluateLogic', () => {
     assert.match(alertsFor(`kwh:${AC_ID}`)[0].service_data.title, /\[LOW\] Livingroom AC kWh frozen/);
     assert.equal(alertsFor(`kwh:${AC_ID}`)[0].service_data.data.channel, 'ac_health_low');
 
-    // kWh starts moving again (123.45 -> 123.46) -> clears kWh notification immediately
+    // Outdoor temp flat for 6h (<8h threshold) does NOT trigger stale alert
     state.states['sensor.152832117696006_total_energy_consumption'].state = '123.46';
     state.states[INDOOR_COIL_SENSOR_ID].state = '42'; // indoor coil recovers -> clears indoor coil alert
-    state.states[OUTDOOR_ID] = { state: '5.5', last_reported: new Date().toISOString(), attributes: { friendly_name: 'Outdoor Temp' } };
+    state.states[OUTDOOR_ID] = { state: '5.5', last_reported: new Date(Date.now() - 6 * 3600000).toISOString(), attributes: { friendly_name: 'Outdoor Temp' } };
     state.lastCmds = {};
     evaluateLogic(fakeWs);
     assert.equal(clearsFor(`kwh:${AC_ID}`).length, 1);

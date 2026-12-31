@@ -21,12 +21,13 @@ const ALL_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 // Timing & debounce limits
 const MAX_SENSOR_AGE_HOURS = 2;                   // Mark room temp sensor as offline if no update for this many hours
-const MAX_OUTDOOR_AGE_HOURS = 4;                  // Mark outdoor temp sensor as offline if no update for this many hours
+const MAX_OUTDOOR_AGE_HOURS = 8;                  // Mark outdoor temp sensor as offline if no update for this many hours (avoids flat-night false alarms)
 const RATE_LIMIT_MINUTES = 5;                     // Wait at least this long between 0.5°C setpoint tweaks in cruise mode
 const COAST_WAKEUP_HOLD_MINUTES = 10;             // Hold seeded intake & block downward steps while compressor warms up after coast
 const COAST_WAKEUP_MAX_GAP = 7;                   // Cap coast-wake internal seed at room + this delta (prevents over-seeding warm/stale acTemp)
 const STUCK_SENSOR_MINUTES = 20;                  // Wait this long before flagging/ignoring a frozen AC sensor (acTemp, indoorCoil, Hz, kWh)
-const HEALTH_ALERT_REPEAT_MINUTES = 20;           // Repeat active health notifications every X minutes until recovered
+const HEALTH_ALERT_REPEAT_MINUTES = 20;           // Repeat active HIGH/MEDIUM health notifications every X minutes until recovered
+const HEALTH_LOW_REPEAT_MINUTES = 60;             // Repeat active LOW health notifications (outdoor temp, kWh) less frequently
 const HEARTBEAT_MINUTES = 15;                     // How often to print a full status summary to the logs
 const OFFLINE_DEBOUNCE_MINUTES = 5;               // Wait this long before alerting that an AC is offline
 const WINDOW_DEBOUNCE_MINUTES = 3;                // Window must stay open this long before turning off ACs
@@ -81,9 +82,9 @@ const INDOOR_COIL_DEFROST_MAX = 36;               // Upper bound (°C) for indoo
 
 // Notification styling by severity (separate Android channels so HIGH/MEDIUM/LOW keep their own priority)
 const HEALTH_SEVERITY = {
-  HIGH: { emoji: '🔴', importance: 'high', color: '#ff3b30', channel: 'ac_health_high' },
-  MEDIUM: { emoji: '🟠', importance: 'default', color: '#ff9800', channel: 'ac_health_medium' },
-  LOW: { emoji: '🟡', importance: 'low', color: '#ffc107', channel: 'ac_health_low' }
+  HIGH: { emoji: '🔴', importance: 'high', color: '#ff3b30', channel: 'ac_health_high', repeat: HEALTH_ALERT_REPEAT_MINUTES },
+  MEDIUM: { emoji: '🟠', importance: 'default', color: '#ff9800', channel: 'ac_health_medium', repeat: HEALTH_ALERT_REPEAT_MINUTES },
+  LOW: { emoji: '🟡', importance: 'low', color: '#ffc107', channel: 'ac_health_low', repeat: HEALTH_LOW_REPEAT_MINUTES }
 };
 
 // Shared state used by the automation and unit tests
@@ -843,6 +844,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       modeTag: 'defrost-hold',
       holdReason: null,
       stepReason: null,
+      lastZeroHzAt: isIdle ? now : (prev.lastZeroHzAt ?? 0),
       defrostReason: prev.modeTag === 'defrost-hold' ? prev.defrostReason : defrostReason,
       defrostStartedAt: prev.modeTag === 'defrost-hold' ? prev.defrostStartedAt : now
     };
@@ -1002,6 +1004,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     fan: sameTarget ? prev?.fan : undefined,
     fanReason: sameTarget ? prev?.fanReason : null,
     fanOverride: sameTarget ? Boolean(prev?.fanOverride) : false,
+    ceilingHighActive: sameTarget ? Boolean(prev?.ceilingHighActive) : false,
     blockTime,
     lastTick: now,
     lastChange,
@@ -1035,26 +1038,28 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
   }
 
   const prevFan = rs?.fan;
+  const prevCeilingHigh = Boolean(rs?.ceilingHighActive);
   const demand = Number((targetMode === 'heat' ? targetTemp - rawRoom : rawRoom - targetTemp).toFixed(4));
   const alreadyOverMaxFan = Boolean(prevFan && (FAN_RANKS[prevFan] ?? FAN_RANKS.low) > (FAN_RANKS[maxFan] ?? FAN_RANKS.high));
   const overrideMaxFan = targetMode === 'heat' && (demand >= MAX_FAN_OVERRIDE_ERROR || (alreadyOverMaxFan && demand >= MAX_FAN_OVERRIDE_ERROR - FAN_HYSTERESIS));
   const effectiveMaxFan = overrideMaxFan ? 'high' : maxFan;
+
+  const base = getBaseSensorId(acConfig.entity_id);
+  const now = Date.now();
+  const hz = isSensorFrozen('hz', acConfig.entity_id, now) ? NaN : Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
+  const hvacAction = state.states[acConfig.entity_id]?.attributes?.hvac_action;
+  const compressorOff = hvacAction === 'idle' || (!Number.isNaN(hz) && hz === 0);
+  if (rs && compressorOff) {
+    rs.lastZeroHzAt = now;
+  }
   if (rs?.modeTag === 'defrost-hold' && prevFan) {
     const clampedDefrostFan = clampFan(prevFan, effectiveMaxFan);
     rs.fanOverride = Boolean(overrideMaxFan && (FAN_RANKS[clampedDefrostFan] ?? 0) > (FAN_RANKS[maxFan] ?? FAN_RANKS.high));
     return clampedDefrostFan;
   }
 
-  const base = getBaseSensorId(acConfig.entity_id);
-  const now = Date.now();
-  const hz = isSensorFrozen('hz', acConfig.entity_id, now) ? NaN : Number.parseFloat(state.states[base + '_compressor_frequency']?.state);
   const indoorCoilTemp = isSensorFrozen('indoor_coil', acConfig.entity_id, now) ? NaN : (rs?.indoorCoilTemp ?? Number.parseFloat(state.states[base + '_indoor_coil_temperature']?.state));
   const rawInternal = rs?.rawInternal ?? Number.parseFloat(state.states[acConfig.entity_id]?.attributes?.current_temperature);
-  const hvacAction = state.states[acConfig.entity_id]?.attributes?.hvac_action;
-  const compressorOff = hvacAction === 'idle' || (!Number.isNaN(hz) && hz === 0);
-  if (rs && compressorOff) {
-    rs.lastZeroHzAt = now;
-  }
   const isIdle = rs?.modeTag === 'coast' || (demand <= 0 && compressorOff);
 
   const poolDeltaCfg = Number.parseFloat(acConfig.ceiling_pool_delta);
@@ -1074,6 +1079,7 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
 
   let fan;
   let fanReason = null;
+  let nextCeilingHigh = false;
   if (isIdle) {
     fan = 'low';
     fanReason = rs?.modeTag === 'coast' ? 'coast' : 'idle';
@@ -1081,11 +1087,13 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
     // Hold active cruise fan during brief 0 Hz pauses while still below target (prevents high -> low -> high churn & startup indoor-coil spikes)
     fan = prevFan;
     fanReason = 'pauseHold';
+    nextCeilingHigh = prevCeilingHigh;
   } else {
     const highByDemand = demand >= FAST_WARMUP_DELTA || (prevFan === 'high' && demand >= FAST_WARMUP_DELTA - FAN_HYSTERESIS);
     const highByHz = !Number.isNaN(hz) && ((!inStartupSurge && hz >= highHzOn) || (prevFan === 'high' && hz >= highHzOff));
-    const highByCeiling = ceilingGap >= ceilingOn || (prevFan === 'high' && ceilingGap >= ceilingOff);
+    const highByCeiling = ceilingGap >= ceilingOn || (prevCeilingHigh && prevFan === 'high' && ceilingGap >= ceilingOff);
     const highByCoil = hasOverheat && (indoorCoilTemp >= overheatTemp || (prevFan === 'high' && indoorCoilTemp >= overheatOff));
+    nextCeilingHigh = highByCeiling;
 
     const medByDemand = demand >= COAST_DELTA || (prevFan === 'medium' && demand >= COAST_DELTA - FAN_HYSTERESIS);
     const medByHz = !Number.isNaN(hz) && (hz >= FAN_MED_HZ || (prevFan === 'medium' && hz >= FAN_MED_HZ_RELEASE));
@@ -1123,6 +1131,7 @@ export function getEffectiveFan(acConfig, targetFan, targetTemp, targetMode, use
     rs.fan = fan;
     rs.fanReason = fanOverride ? `${fanReason}+override` : fanReason;
     rs.fanOverride = fanOverride;
+    rs.ceilingHighActive = fan === 'high' && nextCeilingHigh;
   }
   return fan;
 }
@@ -1210,7 +1219,8 @@ function trackHealth(key, fault, val, cfg, now, actions) {
     prev.val = val;
   }
   const entry = state.healthAlerts[key];
-  const due = entry.lastNotifiedAt === 0 || (now - entry.lastNotifiedAt) >= HEALTH_ALERT_REPEAT_MINUTES * MINUTE_MS;
+  const repeatMinutes = HEALTH_SEVERITY[cfg.sev]?.repeat ?? HEALTH_ALERT_REPEAT_MINUTES;
+  const due = entry.lastNotifiedAt === 0 || (now - entry.lastNotifiedAt) >= repeatMinutes * MINUTE_MS;
   if ((now - entry.since) >= cfg.debounce * MINUTE_MS && due) {
     const mins = Math.round((now - entry.since) / MINUTE_MS);
     entry.lastNotifiedAt = now;
@@ -1310,7 +1320,7 @@ function evaluateDataHealth(timeStr, now, actions) {
     }, now, actions);
   }
 
-  // 7. Outdoor temp sensor offline/stale >4h (LOW, 5m)
+  // 7. Outdoor temp sensor offline/stale >8h (LOW, 5m)
   const outId = state.config.outdoor_temp;
   const outErr = outId ? getSensorError(outId, MAX_OUTDOOR_AGE_HOURS) : null;
   trackHealth('outdoor_temp', Boolean(outErr), 'err', {
