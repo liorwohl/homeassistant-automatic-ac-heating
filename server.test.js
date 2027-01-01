@@ -604,6 +604,50 @@ describe('getEffectiveTemp', () => {
     assert.equal(state.roomState[AC_ID].modeTag, 'coil-hold');
   });
 
+  it('steps setpoint down by 0.5°C during coil-hold after 15m sustained >=55 Hz & indoorCoil >= overheatTemp (unless in cold snap >=1.2°C)', () => {
+    const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2.5, temp_multiplier: 5 };
+    state.states[SENSOR_ID].state = '17.65';
+    state.states[AC_ID].attributes.current_temperature = 27;
+    state.states[HZ_ID] = { state: '56' };
+    state.states[INDOOR_COIL_SENSOR_ID] = { state: '47' };
+    getEffectiveTemp(ac, 18, 'heat', '07:10');
+    state.roomState[AC_ID].setpoint = 25;
+    state.roomState[AC_ID].modeTag = 'coil-hold';
+    state.roomState[AC_ID].lastTick = Date.now() - 10 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 10 * 60000;
+
+    // First tick at 56 Hz & 47°C (< 48°C severeOverheat) -> starts 15m timer, holds 25°C
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 25);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coil-hold');
+    assert.ok(state.roomState[AC_ID].coilHighHzSince > 0);
+
+    // 10 minutes later: still holds 25°C
+    state.roomState[AC_ID].coilHighHzSince = Date.now() - 10 * 60000;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 25);
+
+    // 15 minutes sustained at 56 Hz & 47°C -> steps down 25 -> 24.5°C and resets timer
+    state.roomState[AC_ID].coilHighHzSince = Date.now() - 15 * 60000;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 24.5);
+    assert.equal(state.roomState[AC_ID].modeTag, 'coil-hold');
+    assert.equal(state.roomState[AC_ID].stepReason, 'coilHighHz(55Hz/15m)');
+    assert.equal(state.roomState[AC_ID].coilHighHzSince, 0);
+
+    // Drops to 45 Hz -> timer stays cleared and holds 24.5°C
+    state.roomState[AC_ID].lastTick = Date.now() - 10 * 60000;
+    state.roomState[AC_ID].lastChange = Date.now() - 10 * 60000;
+    state.states[HZ_ID] = { state: '45' };
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 24.5);
+    assert.equal(state.roomState[AC_ID].coilHighHzSince, 0);
+
+    // During a cold snap (room 1.3°C below target >= 1.2°C): does NOT step down on high Hz
+    state.states[SENSOR_ID].state = '16.7';
+    state.states[HZ_ID] = { state: '60' };
+    state.states[INDOOR_COIL_SENSOR_ID] = { state: '47' };
+    state.roomState[AC_ID].coilHighHzSince = Date.now() - 20 * 60000;
+    assert.equal(getEffectiveTemp(ac, 18, 'heat', '07:10'), 24.5);
+    assert.equal(state.roomState[AC_ID].coilHighHzSince, 0);
+  });
+
   it('scales coil overheat guard automatically with targetTemp (target + 28°C, capped at 52°C)', () => {
     const ac = { entity_id: AC_ID, temp_sensor: SENSOR_ID, heat_offset: -2, temp_multiplier: 5 };
     // At target=21°C, overheat threshold is 49°C (not 46°C): indoorCoil=47°C must still cruise, indoorCoil=49°C triggers coil-hold

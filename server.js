@@ -69,6 +69,7 @@ const COIL_OVERHEAT_OFFSET = 28;                  // Auto coil overheat threshol
 const COIL_OVERHEAT_MIN = 42;                     // Lower bound (°C) for auto coil overheat guard
 const COIL_OVERHEAT_MAX = 52;                     // Upper bound (°C) for auto coil overheat guard (below hardware high-pressure derating)
 const COIL_STEPDOWN_DELTA = 2;                    // Step setpoint down by 0.5°C every 5m during coil-hold if indoor coil stays >= overheatTemp + this delta
+const COIL_HIGH_HZ_STEPDOWN_MINUTES = 15;         // Step setpoint down by 0.5°C during coil-hold if hz >= 55 and indoor coil >= overheatTemp for this long (while within 1.2°C of target)
 const COIL_OVERHEAT_RELEASE_DELTA = 8;            // Hysteresis (°C) below coil overheat threshold before releasing HIGH fan
 const FAN_RANKS = { low: 0, medium: 1, high: 2 }; // Numeric order used to clamp auto fan to a block's Max Auto Fan
 const MAX_FAN_OVERRIDE_ERROR = 2.5;               // Lift a block's max_fan cap (e.g. medium -> high) in heat mode if room drops >= this much (°C) below target
@@ -845,6 +846,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
       holdReason: null,
       stepReason: null,
       lastZeroHzAt: isIdle ? now : (prev.lastZeroHzAt ?? 0),
+      coilHighHzSince: 0,
       defrostReason: prev.modeTag === 'defrost-hold' ? prev.defrostReason : defrostReason,
       defrostStartedAt: prev.modeTag === 'defrost-hold' ? prev.defrostStartedAt : now
     };
@@ -906,6 +908,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
   let holdReason = null;
   let coilHoldReason = null;
   let stepReason = null;
+  let coilHighHzSince = 0;
 
   if (targetMode === 'heat' && rawError >= warmupThreshold && allowFastWarmup) {
     // Blast at maxTemp only on cold starts / coast wake when room is >= 1.0°C below target (exit only below 0.8°C)
@@ -978,11 +981,22 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
         if (capped !== holdSetpoint) { stepReason = 'coilSaturated'; }
       } else if (nextSetpoint >= holdSetpoint) {
         const severeOverheat = !Number.isNaN(indoorCoilTemp) && !isIdle && indoorCoilTemp >= overheatTemp + COIL_STEPDOWN_DELTA;
+        const highHzPlateau = !isIdle
+          && rawError < COLD_SNAP_RAMP_START_ERROR
+          && !Number.isNaN(hz) && hz >= CRUISE_MAX_STEPUP_HZ
+          && !Number.isNaN(indoorCoilTemp) && indoorCoilTemp >= overheatTemp;
+        if (highHzPlateau) {
+          coilHighHzSince = (sameTarget && prev?.coilHighHzSince) ? prev.coilHighHzSince : now;
+        }
+        const sustainedHighHz = highHzPlateau && (now - coilHighHzSince) >= COIL_HIGH_HZ_STEPDOWN_MINUTES * MINUTE_MS;
         const minSinceHoldChange = resumingActive ? RATE_LIMIT_MINUTES : Math.max(0, (now - holdLastChange) / MINUTE_MS);
-        if (severeOverheat && minSinceHoldChange >= RATE_LIMIT_MINUTES && holdSetpoint > minTemp) {
+        if ((severeOverheat || sustainedHighHz) && minSinceHoldChange >= RATE_LIMIT_MINUTES && holdSetpoint > minTemp) {
           nextSetpoint = Number((Math.max(minTemp, holdSetpoint - step)).toFixed(1));
           lastChange = now;
-          stepReason = `coilOverheat(${Number((overheatTemp + COIL_STEPDOWN_DELTA).toFixed(1))}°C)`;
+          coilHighHzSince = 0;
+          stepReason = severeOverheat
+            ? `coilOverheat(${Number((overheatTemp + COIL_STEPDOWN_DELTA).toFixed(1))}°C)`
+            : `coilHighHz(${CRUISE_MAX_STEPUP_HZ}Hz/${COIL_HIGH_HZ_STEPDOWN_MINUTES}m)`;
         } else {
           nextSetpoint = holdSetpoint;
           lastChange = holdLastChange;
@@ -1018,6 +1032,7 @@ export function getEffectiveTemp(acConfig, targetTemp, targetMode, blockTime, us
     indoorCoilTemp: Number.isNaN(indoorCoilTemp) ? (indoorCoilFrozen ? undefined : prev?.indoorCoilTemp) : indoorCoilTemp,
     fanChangedAt: sameTarget ? prev?.fanChangedAt : 0,
     lastZeroHzAt: isIdle ? now : (sameTarget ? (prev?.lastZeroHzAt ?? 0) : 0),
+    coilHighHzSince,
     coastWokeAt: wakingFromCoast ? now : (sameTarget && modeTag !== 'coast' ? (prev?.coastWokeAt ?? 0) : 0),
     defrostReason: null,
     defrostStartedAt: 0
@@ -1613,12 +1628,14 @@ function evaluateSingleAc(ac, timeStr, now, isHeartbeat, actions) {
   const indoorCoilInfo = Number.isNaN(indoorCoilTemp) ? '' : ` indoorCoil=${indoorCoilTemp}°C`;
   const outdoorCoilInfo = Number.isNaN(outdoorCoilTemp) ? '' : ` outdoorCoil=${outdoorCoilTemp}°C`;
   const holdInfo = rs?.holdReason ? ` hold=${rs.holdReason}` : '';
+  const highHzMins = rs?.coilHighHzSince ? Math.round((now - rs.coilHighHzSince) / MINUTE_MS) : 0;
+  const highHzInfo = highHzMins > 0 ? ` highHz=${highHzMins}m` : '';
   const rampInfo = rs?.coldSnapActive ? ` ramp=${Math.round(rs.maxStepupHz)}Hz/${rs.overheatTemp}°C` : '';
   const fanOverrideInfo = rs?.fanOverride ? ' fanOverride' : '';
   const energyInfo = getEnergyInfo(ac.entity_id, now);
   const actionInfo = s.attributes.hvac_action ? ` action=${s.attributes.hvac_action}` : '';
   const sensorInfo = (rs
-    ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}${holdInfo}${rampInfo}${fanOverrideInfo}`
+    ? `room=${rs.rawRoom}°C acTemp=${rs.rawInternal}°C mode=${rs.modeTag}${holdInfo}${highHzInfo}${rampInfo}${fanOverrideInfo}`
     : `acTemp=${s.attributes.current_temperature ?? '?'}°C`) + hzInfo + indoorCoilInfo + outdoorCoilInfo + actionInfo + energyInfo;
   if (target.mode === 'heat' && s.state === 'heat') {
     recordCopTick(ac, s, rs, hzVal, indoorCoilTemp, now, targetTemp, outdoorCoilTemp);
